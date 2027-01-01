@@ -5,6 +5,11 @@ import FoundationModels
 struct DriveToolServices: Sendable {
     let io: DriveIOActor
     let indexer: DriveIndexer
+    let bundleQueue: BundleHandoffQueue
+
+    var dispatcher: DriveToolDispatcher {
+        DriveToolDispatcher(services: self)
+    }
 }
 
 struct ListFoldersTool: Tool {
@@ -19,17 +24,7 @@ struct ListFoldersTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let path = arguments.relativePath
-        let result = try await services.io.listChildren(relativePath: path, cap: 100)
-        var lines: [String] = [
-            "path: \(path.isEmpty ? "." : path)",
-            "count: \(result.entries.count)\(result.truncated ? " (truncated from \(result.totalEligible))" : "")"
-        ]
-        for entry in result.entries {
-            let kind = entry.isDirectory ? "dir" : "file"
-            lines.append("- [\(kind)] \(entry.relativePath) (\(entry.sizeBytes) bytes)")
-        }
-        return lines.joined(separator: "\n")
+        try await services.dispatcher.listFolders(relativePath: arguments.relativePath)
     }
 }
 
@@ -45,9 +40,7 @@ struct SearchFilenamesTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let hits = try await services.indexer.searchFilenames(query: arguments.query, limit: 30)
-        if hits.isEmpty { return "No filename matches for \(arguments.query)" }
-        return hits.map { "- \($0.relativePath) (\($0.sizeBytes) bytes)" }.joined(separator: "\n")
+        try await services.dispatcher.searchFilenames(query: arguments.query)
     }
 }
 
@@ -63,12 +56,7 @@ struct SearchTextTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let hits = try await services.indexer.searchText(query: arguments.query, limit: 20)
-        if hits.isEmpty { return "No text matches for \(arguments.query)" }
-        return hits.map { hit in
-            let snip = hit.snippet ?? ""
-            return "- \(hit.relativePath)\n  \(snip)"
-        }.joined(separator: "\n")
+        try await services.dispatcher.searchText(query: arguments.query)
     }
 }
 
@@ -84,10 +72,91 @@ struct ReadFileExcerptTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let excerpt = try await services.io.readExcerpt(relativePath: arguments.relativePath)
-        var header = "file: \(excerpt.relativePath)\nbytes: \(excerpt.utf8Bytes)"
-        if excerpt.isTruncated { header += " (truncated)" }
-        return header + "\n\n" + excerpt.text
+        try await services.dispatcher.readFileExcerpt(relativePath: arguments.relativePath)
+    }
+}
+
+struct DriveStatsTool: Tool {
+    let name = "drive_stats"
+    let description = "Summarize indexed file count, total bytes, extension breakdown, and top folders."
+    let services: DriveToolServices
+
+    @Generable
+    struct Arguments {
+        /// FoundationModels requires a generable argument shape; value is ignored.
+        @Guide(description: "Unused. Pass an empty string.")
+        let unused: String
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        _ = arguments
+        return try await services.dispatcher.driveStats()
+    }
+}
+
+struct LargestFilesTool: Tool {
+    let name = "largest_files"
+    let description = "Return the top N largest indexed files (bounded)."
+    let services: DriveToolServices
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Max files to return (1-40). Default 15.")
+        let limit: Int
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        let limit = arguments.limit == 0 ? 15 : arguments.limit
+        return try await services.dispatcher.largestFiles(limit: limit)
+    }
+}
+
+struct RecentFilesTool: Tool {
+    let name = "recent_files"
+    let description = "Return the top N most recently modified indexed files (bounded)."
+    let services: DriveToolServices
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Max files to return (1-40). Default 15.")
+        let limit: Int
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        let limit = arguments.limit == 0 ? 15 : arguments.limit
+        return try await services.dispatcher.recentFiles(limit: limit)
+    }
+}
+
+struct FolderSummaryTool: Tool {
+    let name = "folder_summary"
+    let description = "Summarize a specific relative folder: file count, size, subfolders, extensions, sample filenames."
+    let services: DriveToolServices
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Relative folder path under the drive root. Use empty string or . for the root.")
+        let relativePath: String
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        try await services.dispatcher.folderSummary(relativePath: arguments.relativePath)
+    }
+}
+
+struct AddToBundleTool: Tool {
+    let name = "add_to_bundle"
+    let description = "Queue a verified relative path into the live handoff Bundle Drawer for user review/export/send."
+    let services: DriveToolServices
+
+    @Generable
+    struct Arguments {
+        @Guide(description: "Relative file path under the approved drive root.")
+        let relativePath: String
+    }
+
+    func call(arguments: Arguments) async throws -> String {
+        try await services.dispatcher.addToBundle(relativePath: arguments.relativePath)
     }
 }
 
@@ -97,7 +166,12 @@ enum DriveToolFactory {
             ListFoldersTool(services: services),
             SearchFilenamesTool(services: services),
             SearchTextTool(services: services),
-            ReadFileExcerptTool(services: services)
+            ReadFileExcerptTool(services: services),
+            DriveStatsTool(services: services),
+            LargestFilesTool(services: services),
+            RecentFilesTool(services: services),
+            FolderSummaryTool(services: services),
+            AddToBundleTool(services: services)
         ]
     }
 }
