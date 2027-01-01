@@ -221,7 +221,7 @@ jobs:
       - name: Remove API key material
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/asc"
+          rm -rf "$RUNNER_TEMP/asc" "$RUNNER_TEMP/asc-venv"
           rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           rmdir "$HOME/.appstoreconnect/private_keys" 2>/dev/null || true
           rmdir "$HOME/.appstoreconnect" 2>/dev/null || true
