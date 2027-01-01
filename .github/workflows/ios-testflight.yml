@@ -324,18 +324,42 @@ jobs:
           rm -f "$RUNNER_TEMP/asc/dist.p12"
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN"
           security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution"
           # Xcode 16+/26 reads profiles from UserData; keep the legacy MobileDevice path too.
           PROFILE_DEST_A="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
           PROFILE_DEST_B="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$PROFILE_DEST_A" "$PROFILE_DEST_B"
-          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${ASC_PROFILE_UUID}.mobileprovision"
-          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${ASC_PROFILE_UUID}.mobileprovision"
+          # Prefer the UUID embedded in the profile (not only the ASC API attribute).
+          PROFILE_PLIST="$RUNNER_TEMP/asc/profile.plist"
+          security cms -D -i "$ASC_PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")"
+          PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")"
+          PROFILE_TEAM="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")"
+          PROFILE_TYPE="$(/usr/libexec/PlistBuddy -c 'Print :ProfileType' "$PROFILE_PLIST")"
+          echo "Installed profile name=$PROFILE_NAME uuid=$PROFILE_UUID type=$PROFILE_TYPE"
+          if [ "$PROFILE_TEAM" != "$APPLE_TEAM_ID" ]; then
+            echo "::error::Profile TeamIdentifier ($PROFILE_TEAM) does not match APPLE_TEAM_ID"
+            exit 1
+          fi
+          case "$PROFILE_TYPE" in
+            *"App Store"*|*"app-store"*|*"AppStore"*) ;;
+            *)
+              echo "::error::Expected an iOS App Store profile, got ProfileType=$PROFILE_TYPE"
+              exit 1
+              ;;
+          esac
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${PROFILE_UUID}.mobileprovision"
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${PROFILE_UUID}.mobileprovision"
+          echo "ASC_PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
+          echo "ASC_PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
           ls -la "$PROFILE_DEST_A" "$PROFILE_DEST_B"
-          security cms -D -i "$PROFILE_DEST_A/${ASC_PROFILE_UUID}.mobileprovision" \
-            | plutil -extract Name raw -o - -
 
-      - name: Archive (unsigned; export re-signs)
+      # exportArchive's IDEProfileLocator still reports "No iOS App Store profiles …
+      # are installed" on accountless macos-26 runners even when the .mobileprovision
+      # is present under both UserData and MobileDevice paths. Keep the archive
+      # unsigned, then codesign + zip the IPA ourselves (no -exportArchive).
+      - name: Archive (unsigned; codesign packages IPA)
         run: |
           set -o pipefail
           xcodebuild archive \
@@ -353,28 +377,64 @@ jobs:
             | tee "$RUNNER_TEMP/archive.log"
           grep -q "ARCHIVE SUCCEEDED" "$RUNNER_TEMP/archive.log"
 
-      - name: Export signed IPA
+      - name: Codesign and package IPA
         run: |
-          # Keep the ephemeral signing keychain unlocked for export.
           security unlock-keychain -p "$ASC_KEYCHAIN_PW" "$ASC_KEYCHAIN"
           security list-keychains -d user -s "$ASC_KEYCHAIN" login.keychain-db
-          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
-            /usr/libexec/PlistBuddy -c "Set :teamID $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
-          /usr/libexec/PlistBuddy -c "Delete :provisioningProfiles" apps/ios/DriveMindR1a/ExportOptions.plist || true
-          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles dict" apps/ios/DriveMindR1a/ExportOptions.plist
-          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:com.jarededwards.drivemind string $ASC_PROFILE_NAME" apps/ios/DriveMindR1a/ExportOptions.plist
-          plutil -p apps/ios/DriveMindR1a/ExportOptions.plist
-          set -o pipefail
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
-            -exportOptionsPlist apps/ios/DriveMindR1a/ExportOptions.plist \
-            -exportPath "$RUNNER_TEMP/DriveMindExport" \
-            | tee "$RUNNER_TEMP/export.log"
-          grep -q "EXPORT SUCCEEDED" "$RUNNER_TEMP/export.log"
-          IPA="$(find "$RUNNER_TEMP/DriveMindExport" -name '*.ipa' | head -n1)"
-          test -n "$IPA"
+          APP="$RUNNER_TEMP/DriveMind.xcarchive/Products/Applications/DriveMind.app"
+          test -d "$APP"
+          IDENTITY="$(security find-identity -v -p codesigning "$ASC_KEYCHAIN" | awk -F'"' '/Apple Distribution/{print $2; exit}')"
+          test -n "$IDENTITY"
+          echo "Signing with: $IDENTITY"
+          PROFILE_PLIST="$RUNNER_TEMP/asc/profile.plist"
+          if [ ! -f "$PROFILE_PLIST" ]; then
+            security cms -D -i "$ASC_PROFILE_PATH" > "$PROFILE_PLIST"
+          fi
+          /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$PROFILE_PLIST" \
+            > "$RUNNER_TEMP/asc/entitlements.plist"
+          plutil -p "$RUNNER_TEMP/asc/entitlements.plist"
+          rm -rf "$APP/_CodeSignature"
+          cp "$ASC_PROFILE_PATH" "$APP/embedded.mobileprovision"
+          # Sign nested Mach-Os first (Frameworks / PlugIns), then the app bundle.
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -name '*.framework' -maxdepth 1 -print0 \
+              | while IFS= read -r -d '' fw; do
+                  codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+                    --timestamp=none "$fw"
+                done
+          fi
+          if [ -d "$APP/PlugIns" ]; then
+            find "$APP/PlugIns" -name '*.appex' -maxdepth 1 -print0 \
+              | while IFS= read -r -d '' appex; do
+                  codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+                    --entitlements "$RUNNER_TEMP/asc/entitlements.plist" \
+                    --generate-entitlement-der --timestamp=none "$appex"
+                done
+          fi
+          codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+            --entitlements "$RUNNER_TEMP/asc/entitlements.plist" \
+            --generate-entitlement-der --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$APP" | plutil -p -
+          EXPORT_DIR="$RUNNER_TEMP/DriveMindExport"
+          rm -rf "$EXPORT_DIR"
+          mkdir -p "$EXPORT_DIR/Payload"
+          cp -R "$APP" "$EXPORT_DIR/Payload/"
+          if [ -d "$RUNNER_TEMP/DriveMind.xcarchive/SwiftSupport" ]; then
+            cp -R "$RUNNER_TEMP/DriveMind.xcarchive/SwiftSupport" "$EXPORT_DIR/"
+          fi
+          (
+            cd "$EXPORT_DIR"
+            if [ -d SwiftSupport ]; then
+              zip -qr DriveMind.ipa Payload SwiftSupport
+            else
+              zip -qr DriveMind.ipa Payload
+            fi
+          )
+          IPA="$EXPORT_DIR/DriveMind.ipa"
+          test -f "$IPA"
           echo "IPA=$IPA" >> "$GITHUB_ENV"
-          ls -la "$RUNNER_TEMP/DriveMindExport"
+          ls -la "$EXPORT_DIR"
 
       - name: Upload IPA to App Store Connect
         run: |
