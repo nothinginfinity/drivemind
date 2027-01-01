@@ -1,4 +1,4 @@
-name: DriveMind R1a iOS unsigned compile
+name: DriveMind iOS compile + unit tests
 on:
   pull_request:
     paths:
@@ -9,16 +9,28 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: drivemind-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios-simulator:
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - name: Install project generator
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Generate isolated Xcode project
+
+      - name: Generate Xcode project
         run: xcodegen generate --spec apps/ios/DriveMindR1a/project.yml --project apps/ios/DriveMindR1a
+
       - name: Compile unsigned iPhone simulator app
         run: |
           xcodebuild -project apps/ios/DriveMindR1a/DriveMindR1a.xcodeproj \
@@ -26,6 +38,31 @@ jobs:
             -configuration Debug \
             -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/DriveMindR1aDerivedData" \
+            -derivedDataPath "$RUNNER_TEMP/DriveMindDerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Run unit tests
+        run: |
+          DEST=$(
+            xcrun simctl list devices available \
+              | grep -E 'iPhone 16( |$)' \
+              | head -n1 \
+              | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/'
+          )
+          if [ -z "$DEST" ]; then
+            DEST=$(
+              xcrun simctl list devices available \
+                | grep -E 'iPhone' \
+                | head -n1 \
+                | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/'
+            )
+          fi
+          echo "Using simulator UDID: $DEST"
+          xcodebuild test \
+            -project apps/ios/DriveMindR1a/DriveMindR1a.xcodeproj \
+            -scheme DriveMindR1a \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEST" \
+            -derivedDataPath "$RUNNER_TEMP/DriveMindDerivedData" \
+            CODE_SIGNING_ALLOWED=NO

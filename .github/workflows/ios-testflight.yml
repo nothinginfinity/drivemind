@@ -1,0 +1,91 @@
+name: DriveMind TestFlight (signed upload)
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_sha:
+        description: "Full commit SHA to build and upload (must equal the SHA Jared approved)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drivemind-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    environment: testflight
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.confirm_sha }}
+          persist-credentials: false
+
+      - name: Verify SHA and Xcode 26
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ inputs.confirm_sha }}"
+          xcodebuild -version
+          xcodebuild -version | head -n1 | grep -E 'Xcode 26'
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec apps/ios/DriveMindR1a/project.yml --project apps/ios/DriveMindR1a
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
+
+      - name: Archive (automatic signing via ASC API key)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          test -n "$ASC_KEY_ID"
+          test -n "$ASC_ISSUER_ID"
+          test -n "$TEAM_ID"
+          xcodebuild archive \
+            -project apps/ios/DriveMindR1a/DriveMindR1a.xcodeproj \
+            -scheme DriveMindR1a \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.jarededwards.drivemind \
+            MARKETING_VERSION=0.1.0 \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
+
+      - name: Export + upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
+            /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
+            -exportOptionsPlist apps/ios/DriveMindR1a/ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/DriveMindExport" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Remove API key material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc"
