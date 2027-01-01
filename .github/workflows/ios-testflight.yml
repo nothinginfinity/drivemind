@@ -40,27 +40,6 @@ jobs:
       - name: Write App Store Connect API key
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-        run: |
-          umask 077
-          mkdir -p "$RUNNER_TEMP/asc"
-          KEY_FILE="$RUNNER_TEMP/asc/AuthKey.p8"
-          # Accept raw PEM, PEM with literal "\n" / CRLF, or base64-encoded PEM
-          if printf '%s' "$ASC_KEY_P8" | grep -q 'BEGIN'; then
-            printf '%s' "$ASC_KEY_P8" | tr -d '\r' | sed 's/\\n/\n/g' > "$KEY_FILE"
-          else
-            printf '%s' "$ASC_KEY_P8" | tr -d '\r\n ' | base64 -D > "$KEY_FILE"
-          fi
-          [ -n "$(tail -c1 "$KEY_FILE")" ] && echo >> "$KEY_FILE"
-          if ! head -1 "$KEY_FILE" | grep -q '^-----BEGIN PRIVATE KEY-----$'; then
-            echo "::error::ASC_KEY_P8 secret is not a valid .p8 PEM (expected '-----BEGIN PRIVATE KEY-----')"
-            exit 1
-          fi
-
-      # Archive unsigned: xcodebuild archive with CODE_SIGN_STYLE=Automatic asks for an
-      # iOS App Development profile / Xcode Accounts session. ASC API key cloud signing
-      # applies at -exportArchive (distribution cert+profile), not during archive.
-      - name: Archive (unsigned; signing happens at export)
-        env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
@@ -68,6 +47,39 @@ jobs:
           test -n "$ASC_KEY_ID"
           test -n "$ASC_ISSUER_ID"
           test -n "$TEAM_ID"
+          umask 077
+          # Xcode/altool discover keys under ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8.
+          # Also keep a RUNNER_TEMP copy for explicit -authenticationKeyPath + cleanup.
+          mkdir -p "$HOME/.appstoreconnect/private_keys" "$RUNNER_TEMP/asc"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          # Accept raw PEM, PEM with literal "\n" / CRLF, or base64-encoded PEM
+          if printf '%s' "$ASC_KEY_P8" | grep -q 'BEGIN'; then
+            printf '%s' "$ASC_KEY_P8" | tr -d '\r' | sed 's/\\n/\n/g' > "$KEY_FILE"
+          else
+            printf '%s' "$ASC_KEY_P8" | tr -d '\r\n ' | base64 -D > "$KEY_FILE"
+          fi
+          [ -n "$(tail -c1 "$KEY_FILE")" ] && echo >> "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          cp "$KEY_FILE" "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
+          if ! head -1 "$KEY_FILE" | grep -q '^-----BEGIN PRIVATE KEY-----$'; then
+            echo "::error::ASC_KEY_P8 secret is not a valid .p8 PEM (expected '-----BEGIN PRIVATE KEY-----')"
+            exit 1
+          fi
+          if ! tail -1 "$KEY_FILE" | grep -q '^-----END PRIVATE KEY-----$'; then
+            echo "::error::ASC_KEY_P8 secret is missing the '-----END PRIVATE KEY-----' footer"
+            exit 1
+          fi
+          # Soft reachability check: a blocked Apple host often surfaces as "No Accounts…"
+          curl -fsS -o /dev/null -w 'asc_api_http=%{http_code}\n' \
+            --connect-timeout 10 --max-time 20 \
+            https://api.appstoreconnect.apple.com/v1/apps || \
+            echo "::warning::Could not reach api.appstoreconnect.apple.com (network may block ASC)"
+
+      # Archive unsigned: xcodebuild archive with CODE_SIGN_STYLE=Automatic asks for an
+      # iOS App Development profile / Xcode Accounts session. ASC API key cloud signing
+      # applies at -exportArchive (distribution cert+profile), not during archive.
+      - name: Archive (unsigned; signing happens at export)
+        run: |
           xcodebuild archive \
             -project apps/ios/DriveMindR1a/DriveMindR1a.xcodeproj \
             -scheme DriveMindR1a \
@@ -87,19 +99,28 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          test -f "$KEY_FILE"
           /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
             /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
           # Cloud-signs with the ASC API key (method=app-store-connect, signingStyle=automatic)
           # and uploads to App Store Connect / TestFlight. No Apple ID in Xcode Accounts needed.
+          # Use an absolute path — relative auth key paths are ignored by some Xcode 26 builds.
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
             -exportOptionsPlist apps/ios/DriveMindR1a/ExportOptions.plist \
             -exportPath "$RUNNER_TEMP/DriveMindExport" \
             -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
+            -authenticationKeyPath "$KEY_FILE" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 
       - name: Remove API key material
         if: always()
-        run: rm -rf "$RUNNER_TEMP/asc"
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          rm -rf "$RUNNER_TEMP/asc"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          rmdir "$HOME/.appstoreconnect/private_keys" 2>/dev/null || true
+          rmdir "$HOME/.appstoreconnect" 2>/dev/null || true
