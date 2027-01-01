@@ -18,8 +18,8 @@ enum IntentDriveAccess {
 }
 
 struct SearchDriveIntent: AppIntent {
-    static var title: LocalizedStringResource = "Search Drive"
-    static var description = IntentDescription(
+    static let title: LocalizedStringResource = "Search Drive"
+    static let description = IntentDescription(
         "Search the local DriveMind FTS5/metadata index and return matching relative paths and snippets."
     )
 
@@ -59,16 +59,16 @@ enum DriveSearchMode: String, AppEnum {
     case text
     case filename
 
-    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Search Mode")
-    static var caseDisplayRepresentations: [DriveSearchMode: DisplayRepresentation] = [
+    static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Search Mode")
+    static let caseDisplayRepresentations: [DriveSearchMode: DisplayRepresentation] = [
         .text: "Full text (FTS5)",
         .filename: "Filenames / paths"
     ]
 }
 
 struct ReadFileExcerptIntent: AppIntent {
-    static var title: LocalizedStringResource = "Read File Excerpt"
-    static var description = IntentDescription(
+    static let title: LocalizedStringResource = "Read File Excerpt"
+    static let description = IntentDescription(
         "Read a bounded UTF-8 excerpt from a relative path on the connected DriveMind folder."
     )
 
@@ -90,8 +90,8 @@ struct ReadFileExcerptIntent: AppIntent {
 }
 
 struct BuildDistilledBundleIntent: AppIntent {
-    static var title: LocalizedStringResource = "Build Distilled Bundle"
-    static var description = IntentDescription(
+    static let title: LocalizedStringResource = "Build Distilled Bundle"
+    static let description = IntentDescription(
         "Assemble selected relative paths into a distilled JSON bundle for Slop Talk v2 POST /api/import/bundle or cloud LLM Shortcuts."
     )
 
