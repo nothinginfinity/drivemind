@@ -433,6 +433,10 @@ jobs:
             --generate-entitlement-der --timestamp=none "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -d --entitlements :- "$APP" | plutil -p -
+          # App Store Connect rejects uploads without CFBundleIconName + compiled AppIcon.
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist"
+          test -f "$APP/Assets.car"
+          ls -la "$APP" | head -n 50
           EXPORT_DIR="$RUNNER_TEMP/DriveMindExport"
           rm -rf "$EXPORT_DIR"
           mkdir -p "$EXPORT_DIR/Payload"
