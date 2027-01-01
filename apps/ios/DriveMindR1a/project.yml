@@ -16,10 +16,6 @@ targets:
       - path: Sources
     resources:
       - path: Resources/Assets.xcassets
-        buildPhase: resources
-      - path: Resources
-        excludes:
-          - "Assets.xcassets/**"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jarededwards.drivemind
