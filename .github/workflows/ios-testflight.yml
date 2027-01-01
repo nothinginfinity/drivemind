@@ -344,12 +344,19 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$PROFILE_PLIST" >/dev/null 2>&1 && HAS_DEVICES=1
           GET_TASK_ALLOW="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$PROFILE_PLIST" 2>/dev/null || echo false)"
           echo "Installed profile name=$PROFILE_NAME uuid=$PROFILE_UUID app_id=$PROFILE_APP_ID type=${PROFILE_TYPE:-none}"
-          if [ "$PROFILE_TEAM" != "$APPLE_TEAM_ID" ]; then
-            echo "::error::Profile TeamIdentifier ($PROFILE_TEAM) does not match APPLE_TEAM_ID"
+          # The ASC-minted cert/profile are authoritative for the team. A wrong
+          # APPLE_TEAM_ID repository variable previously made exportArchive look
+          # for profiles under a different team ("No iOS App Store profiles for
+          # team … are installed") even though the profile was on disk.
+          if [ -z "$PROFILE_TEAM" ]; then
+            echo "::error::Profile is missing TeamIdentifier"
             exit 1
           fi
-          if [ "$PROFILE_APP_ID" != "${APPLE_TEAM_ID}.com.jarededwards.drivemind" ]; then
-            echo "::error::Profile application-identifier ($PROFILE_APP_ID) does not match expected bundle"
+          if [ "$PROFILE_TEAM" != "$APPLE_TEAM_ID" ]; then
+            echo "::warning::APPLE_TEAM_ID var does not match signing profile TeamIdentifier ($PROFILE_TEAM); using the profile team for this run"
+          fi
+          if [ "$PROFILE_APP_ID" != "${PROFILE_TEAM}.com.jarededwards.drivemind" ]; then
+            echo "::error::Profile application-identifier ($PROFILE_APP_ID) does not match ${PROFILE_TEAM}.com.jarededwards.drivemind"
             exit 1
           fi
           if [ "$HAS_DEVICES" -eq 1 ] || [ "$GET_TASK_ALLOW" = "true" ]; then
@@ -358,8 +365,11 @@ jobs:
           fi
           cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${PROFILE_UUID}.mobileprovision"
           cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${PROFILE_UUID}.mobileprovision"
-          echo "ASC_PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
-          echo "ASC_PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          {
+            echo "APPLE_TEAM_ID=$PROFILE_TEAM"
+            echo "ASC_PROFILE_UUID=$PROFILE_UUID"
+            echo "ASC_PROFILE_NAME=$PROFILE_NAME"
+          } >> "$GITHUB_ENV"
           ls -la "$PROFILE_DEST_A" "$PROFILE_DEST_B"
 
       # exportArchive's IDEProfileLocator still reports "No iOS App Store profiles …
