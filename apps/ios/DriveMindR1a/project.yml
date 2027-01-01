@@ -34,7 +34,9 @@ targets:
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
-    scheme: {}
+    scheme:
+      testTargets:
+        - DriveMindR1aTests
   DriveMindR1aTests:
     type: bundle.unit-test
     platform: iOS
@@ -49,6 +51,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DriveMind.app/DriveMind"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 schemes:
   DriveMindR1a:
     build:
@@ -56,6 +60,6 @@ schemes:
         DriveMindR1a: all
         DriveMindR1aTests: [test]
     test:
+      config: Debug
       targets:
         - DriveMindR1aTests
-      gatherCoverageData: false
