@@ -1,0 +1,65 @@
+name: DriveMindR1a
+options:
+  bundleIdPrefix: com.jarededwards
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targets:
+  DriveMindR1a:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    resources:
+      - path: Resources/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarededwards.drivemind
+        PRODUCT_NAME: DriveMind
+        PRODUCT_MODULE_NAME: DriveMindR1a
+        TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_TESTABILITY: "YES"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_CFBundleDisplayName: DriveMind
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: "NO"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+    scheme:
+      testTargets:
+        - DriveMindR1aTests
+  DriveMindR1aTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: DriveMindR1a
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarededwards.drivemind.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DriveMind.app/DriveMind"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  DriveMindR1a:
+    build:
+      targets:
+        DriveMindR1a: all
+        DriveMindR1aTests: [test]
+    test:
+      config: Debug
+      targets:
+        - DriveMindR1aTests
