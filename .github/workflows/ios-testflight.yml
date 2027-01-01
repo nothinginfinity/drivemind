@@ -336,19 +336,26 @@ jobs:
           PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")"
           PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")"
           PROFILE_TEAM="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")"
-          PROFILE_TYPE="$(/usr/libexec/PlistBuddy -c 'Print :ProfileType' "$PROFILE_PLIST")"
-          echo "Installed profile name=$PROFILE_NAME uuid=$PROFILE_UUID type=$PROFILE_TYPE"
+          PROFILE_APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PROFILE_PLIST")"
+          # ASC-minted .mobileprovision files often omit ProfileType; infer App Store
+          # from missing ProvisionedDevices + get-task-allow false/absent.
+          PROFILE_TYPE="$(/usr/libexec/PlistBuddy -c 'Print :ProfileType' "$PROFILE_PLIST" 2>/dev/null || true)"
+          HAS_DEVICES=0
+          /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$PROFILE_PLIST" >/dev/null 2>&1 && HAS_DEVICES=1
+          GET_TASK_ALLOW="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$PROFILE_PLIST" 2>/dev/null || echo false)"
+          echo "Installed profile name=$PROFILE_NAME uuid=$PROFILE_UUID app_id=$PROFILE_APP_ID type=${PROFILE_TYPE:-none}"
           if [ "$PROFILE_TEAM" != "$APPLE_TEAM_ID" ]; then
             echo "::error::Profile TeamIdentifier ($PROFILE_TEAM) does not match APPLE_TEAM_ID"
             exit 1
           fi
-          case "$PROFILE_TYPE" in
-            *"App Store"*|*"app-store"*|*"AppStore"*) ;;
-            *)
-              echo "::error::Expected an iOS App Store profile, got ProfileType=$PROFILE_TYPE"
-              exit 1
-              ;;
-          esac
+          if [ "$PROFILE_APP_ID" != "${APPLE_TEAM_ID}.com.jarededwards.drivemind" ]; then
+            echo "::error::Profile application-identifier ($PROFILE_APP_ID) does not match expected bundle"
+            exit 1
+          fi
+          if [ "$HAS_DEVICES" -eq 1 ] || [ "$GET_TASK_ALLOW" = "true" ]; then
+            echo "::error::Profile looks like Development/Ad Hoc (devices=$HAS_DEVICES get-task-allow=$GET_TASK_ALLOW), need App Store"
+            exit 1
+          fi
           cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${PROFILE_UUID}.mobileprovision"
           cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${PROFILE_UUID}.mobileprovision"
           echo "ASC_PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
