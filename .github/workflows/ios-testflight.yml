@@ -416,29 +416,27 @@ jobs:
           # Compile the asset catalog into the .app and ensure CFBundleIconName is set
           # before codesign so App Store Connect accepts the IPA (90713 / 90022).
           ls -la "$APP" | head -n 80
-          if [ ! -f "$APP/Assets.car" ]; then
-            echo "Assets.car missing from archive; compiling asset catalog with actool"
-            PARTIAL_PLIST="$RUNNER_TEMP/asc/assetcatalog_generated_info.plist"
-            xcrun actool apps/ios/DriveMindR1a/Resources/Assets.xcassets \
-              --compile "$APP" \
-              --platform iphoneos \
-              --minimum-deployment-target 26.0 \
-              --app-icon AppIcon \
-              --output-partial-info-plist "$PARTIAL_PLIST" \
-              --compress-pngs \
-              --enable-on-demand-resources NO \
-              --notices --warnings
-          fi
+          PARTIAL_PLIST="$RUNNER_TEMP/asc/assetcatalog_generated_info.plist"
+          # Always (re)compile AppIcon into the archived .app. Unsigned archives from
+          # this XcodeGen project omit Assets.car; actool also emits the Info.plist
+          # icon keys ASC validates (CFBundleIconName / CFBundleIcons).
+          xcrun actool apps/ios/DriveMindR1a/Resources/Assets.xcassets \
+            --compile "$APP" \
+            --platform iphoneos \
+            --minimum-deployment-target 26.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$PARTIAL_PLIST" \
+            --compress-pngs \
+            --enable-on-demand-resources NO \
+            --notices --warnings
           test -f "$APP/Assets.car"
-          if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist" >/dev/null 2>&1; then
-            /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$APP/Info.plist"
-          else
-            /usr/libexec/PlistBuddy -c 'Set :CFBundleIconName AppIcon' "$APP/Info.plist"
-          fi
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist"
-          # Also drop the required 120x120 PNG beside Assets.car for legacy ASC checks.
-          cp apps/ios/DriveMindR1a/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-60@2x.png \
-            "$APP/AppIcon60x60@2x.png"
+          test -f "$APP/AppIcon60x60@2x.png"
+          # Merge actool-generated icon keys into Info.plist (authoritative for ASC).
+          /usr/libexec/PlistBuddy -c "Merge $PARTIAL_PLIST" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIconName AppIcon' "$APP/Info.plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$APP/Info.plist"
+          plutil -p "$APP/Info.plist"
+          plutil -p "$PARTIAL_PLIST"
           rm -rf "$APP/_CodeSignature"
           cp "$ASC_PROFILE_PATH" "$APP/embedded.mobileprovision"
           # Sign nested Mach-Os first (Frameworks / PlugIns), then the app bundle.
@@ -479,6 +477,10 @@ jobs:
           )
           IPA="$EXPORT_DIR/DriveMind.ipa"
           test -f "$IPA"
+          # Confirm ASC-visible keys survived packaging.
+          unzip -p "$IPA" "Payload/DriveMind.app/Info.plist" > "$RUNNER_TEMP/asc/ipa-Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$RUNNER_TEMP/asc/ipa-Info.plist"
+          unzip -l "$IPA" | grep -E 'Assets\.car|AppIcon60x60@2x\.png|Info\.plist'
           echo "IPA=$IPA" >> "$GITHUB_ENV"
           ls -la "$EXPORT_DIR"
 
