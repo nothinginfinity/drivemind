@@ -104,6 +104,10 @@ final class DistilledBundleStore: ObservableObject {
         statusText = "No distilled excerpts yet"
     }
 
+    func setStatus(_ text: String) {
+        statusText = text
+    }
+
     func makeDocument() -> DistilledBundleDocument {
         DistilledBundleDocument(items: items)
     }

@@ -91,7 +91,7 @@ struct BundleExportView: View {
             try Data(document.markdown().utf8).write(to: mdURL, options: .atomic)
             exportURL = url
         } catch {
-            bundleStore.statusText = "Export failed: \(error.localizedDescription)"
+            bundleStore.setStatus("Export failed: \(error.localizedDescription)")
         }
     }
 }
