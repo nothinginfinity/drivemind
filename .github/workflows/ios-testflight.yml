@@ -325,8 +325,15 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
           security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution"
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          cp "$ASC_PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${ASC_PROFILE_UUID}.mobileprovision"
+          # Xcode 16+/26 reads profiles from UserData; keep the legacy MobileDevice path too.
+          PROFILE_DEST_A="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          PROFILE_DEST_B="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DEST_A" "$PROFILE_DEST_B"
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${ASC_PROFILE_UUID}.mobileprovision"
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${ASC_PROFILE_UUID}.mobileprovision"
+          ls -la "$PROFILE_DEST_A" "$PROFILE_DEST_B"
+          security cms -D -i "$PROFILE_DEST_A/${ASC_PROFILE_UUID}.mobileprovision" \
+            | plutil -extract Name raw -o - -
 
       - name: Archive (unsigned; export re-signs)
         run: |
@@ -348,11 +355,15 @@ jobs:
 
       - name: Export signed IPA
         run: |
+          # Keep the ephemeral signing keychain unlocked for export.
+          security unlock-keychain -p "$ASC_KEYCHAIN_PW" "$ASC_KEYCHAIN"
+          security list-keychains -d user -s "$ASC_KEYCHAIN" login.keychain-db
           /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
             /usr/libexec/PlistBuddy -c "Set :teamID $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
           /usr/libexec/PlistBuddy -c "Delete :provisioningProfiles" apps/ios/DriveMindR1a/ExportOptions.plist || true
           /usr/libexec/PlistBuddy -c "Add :provisioningProfiles dict" apps/ios/DriveMindR1a/ExportOptions.plist
           /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:com.jarededwards.drivemind string $ASC_PROFILE_NAME" apps/ios/DriveMindR1a/ExportOptions.plist
+          plutil -p apps/ios/DriveMindR1a/ExportOptions.plist
           set -o pipefail
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
@@ -422,6 +433,7 @@ jobs:
           fi
           if [ -n "${ASC_PROFILE_UUID:-}" ]; then
             rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${ASC_PROFILE_UUID}.mobileprovision"
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${ASC_PROFILE_UUID}.mobileprovision"
           fi
           if [ -n "${ASC_KEYCHAIN:-}" ]; then
             security delete-keychain "$ASC_KEYCHAIN" 2>/dev/null || true
