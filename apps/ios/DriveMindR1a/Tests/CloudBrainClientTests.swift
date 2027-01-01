@@ -64,9 +64,9 @@ final class CloudBrainClientTests: XCTestCase {
             bundleQueue: BundleHandoffQueue()
         )
 
-        var callCount = 0
+        let callCounter = ConcurrentCounter()
         let mock = MockHTTPClient { request in
-            callCount += 1
+            let callCount = await callCounter.increment()
             if callCount == 1 {
                 let payload = """
                 {
@@ -138,6 +138,7 @@ final class CloudBrainClientTests: XCTestCase {
             dispatcher: services.dispatcher
         )
 
+        let callCount = await callCounter.value
         XCTAssertEqual(callCount, 2)
         XCTAssertTrue(result.toolTrace.contains("drive_stats"))
         XCTAssertTrue(result.assistantText.contains("markdown"))
@@ -163,5 +164,15 @@ final class CloudBrainClientTests: XCTestCase {
         XCTAssertTrue(paths.contains("notes/b.txt"))
         XCTAssertTrue(paths.contains("README.md"))
         XCTAssertTrue(paths.contains("docs/plan.md"))
+    }
+}
+
+private actor ConcurrentCounter {
+    private(set) var value = 0
+
+    @discardableResult
+    func increment() -> Int {
+        value += 1
+        return value
     }
 }
