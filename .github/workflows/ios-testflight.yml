@@ -412,15 +412,33 @@ jobs:
           /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$PROFILE_PLIST" \
             > "$RUNNER_TEMP/asc/entitlements.plist"
           plutil -p "$RUNNER_TEMP/asc/entitlements.plist"
-          # GENERATE_INFOPLIST_FILE + ASSETCATALOG_COMPILER_APPICON_NAME does not
-          # always emit CFBundleIconName into the archived Info.plist; App Store
-          # Connect requires it (90713). Inject before codesign.
+          # Unsigned archives sometimes omit a compiled Assets.car / CFBundleIconName.
+          # Compile the asset catalog into the .app and ensure CFBundleIconName is set
+          # before codesign so App Store Connect accepts the IPA (90713 / 90022).
+          ls -la "$APP" | head -n 80
+          if [ ! -f "$APP/Assets.car" ]; then
+            echo "Assets.car missing from archive; compiling asset catalog with actool"
+            PARTIAL_PLIST="$RUNNER_TEMP/asc/assetcatalog_generated_info.plist"
+            xcrun actool apps/ios/DriveMindR1a/Resources/Assets.xcassets \
+              --compile "$APP" \
+              --platform iphoneos \
+              --minimum-deployment-target 26.0 \
+              --app-icon AppIcon \
+              --output-partial-info-plist "$PARTIAL_PLIST" \
+              --compress-pngs \
+              --enable-on-demand-resources NO \
+              --notices --warnings
+          fi
+          test -f "$APP/Assets.car"
           if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist" >/dev/null 2>&1; then
             /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$APP/Info.plist"
+          else
+            /usr/libexec/PlistBuddy -c 'Set :CFBundleIconName AppIcon' "$APP/Info.plist"
           fi
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist"
-          test -f "$APP/Assets.car"
-          ls -la "$APP" | head -n 50
+          # Also drop the required 120x120 PNG beside Assets.car for legacy ASC checks.
+          cp apps/ios/DriveMindR1a/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-60@2x.png \
+            "$APP/AppIcon60x60@2x.png"
           rm -rf "$APP/_CodeSignature"
           cp "$ASC_PROFILE_PATH" "$APP/embedded.mobileprovision"
           # Sign nested Mach-Os first (Frameworks / PlugIns), then the app bundle.
