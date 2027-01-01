@@ -61,13 +61,7 @@ final class ConnectionsSettings: ObservableObject {
     @Published var slopTalkTokenDraft = ""
 
     @Published var cloudPreset: CloudBrainPreset {
-        didSet {
-            UserDefaults.standard.set(cloudPreset.rawValue, forKey: Keys.cloudPreset)
-            if cloudPreset != .custom {
-                cloudEndpoint = cloudPreset.defaultEndpoint
-                cloudModel = cloudPreset.defaultModel
-            }
-        }
+        didSet { UserDefaults.standard.set(cloudPreset.rawValue, forKey: Keys.cloudPreset) }
     }
 
     @Published var cloudEndpoint: String {
@@ -85,11 +79,15 @@ final class ConnectionsSettings: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        slopTalkBaseURL = defaults.string(forKey: Keys.slopTalkBaseURL) ?? Self.defaultSlopTalkBaseURL
         let presetRaw = defaults.string(forKey: Keys.cloudPreset) ?? CloudBrainPreset.openAI.rawValue
-        cloudPreset = CloudBrainPreset(rawValue: presetRaw) ?? .openAI
-        cloudEndpoint = defaults.string(forKey: Keys.cloudEndpoint) ?? cloudPreset.defaultEndpoint
-        cloudModel = defaults.string(forKey: Keys.cloudModel) ?? cloudPreset.defaultModel
+        let preset = CloudBrainPreset(rawValue: presetRaw) ?? .openAI
+        let endpoint = defaults.string(forKey: Keys.cloudEndpoint) ?? preset.defaultEndpoint
+        let model = defaults.string(forKey: Keys.cloudModel) ?? preset.defaultModel
+
+        slopTalkBaseURL = defaults.string(forKey: Keys.slopTalkBaseURL) ?? Self.defaultSlopTalkBaseURL
+        cloudPreset = preset
+        cloudEndpoint = endpoint
+        cloudModel = model
         refreshSecretFlags()
     }
 

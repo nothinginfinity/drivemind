@@ -51,6 +51,9 @@ struct ConnectionsView: View {
                         Text(preset.title).tag(preset)
                     }
                 }
+                .onChange(of: settings.cloudPreset) { _, preset in
+                    settings.applyPreset(preset)
+                }
 
                 TextField("Chat Completions endpoint", text: $settings.cloudEndpoint)
                     .textInputAutocapitalization(.never)
