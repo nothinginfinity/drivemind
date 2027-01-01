@@ -3,6 +3,9 @@ import SQLite3
 
 /// Incremental local SQLite FTS5 + metadata indexer stored in the app container.
 actor DriveIndexer {
+    /// Commit to SQLite every N files so Cancel preserves partial progress and UI climbs.
+    static let commitBatchSize = 40
+
     private let db: SQLiteDatabase
     private let dbURL: URL
 
@@ -59,7 +62,8 @@ actor DriveIndexer {
         _ = try db.step(statement)
     }
 
-    /// Full re-index of currently reachable files via DriveIOActor.
+    /// Streaming re-index: discovers files in small batches, writes SQLite incrementally,
+    /// and emits live progress roughly every 200ms. Never waits on a full pre-scan.
     func reindex(
         driveID: String,
         driveName: String,
@@ -74,62 +78,133 @@ actor DriveIndexer {
         var progress = IndexProgress(isRunning: true, message: "Scanning…")
         onProgress(progress)
 
-        let liveEntries: [DriveEntry]
+        try await io.beginIndexWalk()
+
+        var pendingInTransaction = 0
+        var lastProgressEmit = ContinuousClock.now
+        var transactionOpen = false
+
+        func emitProgress(force: Bool = false) {
+            let elapsed = ContinuousClock.now - lastProgressEmit
+            if !force && elapsed < .milliseconds(200) {
+                return
+            }
+            lastProgressEmit = ContinuousClock.now
+            progress.message = progress.liveSummary
+            onProgress(progress)
+        }
+
+        func ensureTransaction() throws {
+            if !transactionOpen {
+                try db.exec("BEGIN IMMEDIATE;")
+                transactionOpen = true
+            }
+        }
+
+        func commitTransaction() throws {
+            if transactionOpen {
+                try db.exec("COMMIT;")
+                transactionOpen = false
+                pendingInTransaction = 0
+            }
+        }
+
         do {
-            liveEntries = try await io.enumerateFilesForIndex {
-                DriveIndexerCancelBox.shared.isCancelled
-            }
-        } catch LocalReadError.cancelled {
-            progress.isRunning = false
-            progress.isCancelled = true
-            progress.message = "Indexing cancelled"
-            onProgress(progress)
-            throw LocalReadError.cancelled
-        }
-
-        progress.message = "Indexing \(liveEntries.count) files…"
-        onProgress(progress)
-
-        let root = await io.currentRoot()
-        guard let root else { throw LocalReadError.notConnected }
-
-        for entry in liveEntries {
-            if DriveIndexerCancelBox.shared.isCancelled {
-                progress.isRunning = false
-                progress.isCancelled = true
-                progress.message = "Indexing cancelled"
-                onProgress(progress)
-                throw LocalReadError.cancelled
-            }
-            progress.currentPath = entry.relativePath
-            onProgress(progress)
-
-            do {
-                let status = try await indexOne(
-                    driveID: driveID,
-                    entry: entry,
-                    root: root,
-                    io: io
-                )
-                if status.hasPrefix("skipped") {
-                    progress.skipped += 1
-                } else if status == "error" {
-                    progress.errors += 1
-                } else {
-                    progress.indexed += 1
+            while true {
+                if DriveIndexerCancelBox.shared.isCancelled {
+                    try commitTransaction()
+                    progress.isRunning = false
+                    progress.isCancelled = true
+                    progress.message = "Indexing cancelled — kept \(progress.indexed) files"
+                    onProgress(progress)
+                    await io.endIndexWalk()
+                    throw LocalReadError.cancelled
                 }
-            } catch {
-                progress.errors += 1
-            }
-            progress.scanned = progress.indexed + progress.skipped + progress.errors
-            onProgress(progress)
-        }
 
-        try markIndexed(driveID: driveID)
-        progress.isRunning = false
-        progress.currentPath = nil
-        progress.message = "Indexed \(progress.indexed) files"
-        onProgress(progress)
+                let batch = try await io.pullIndexBatch(
+                    limit: Self.commitBatchSize,
+                    isCancelled: { DriveIndexerCancelBox.shared.isCancelled }
+                )
+
+                if let walkError = batch.lastError {
+                    progress.lastError = walkError
+                }
+
+                for file in batch.files {
+                    if DriveIndexerCancelBox.shared.isCancelled {
+                        try commitTransaction()
+                        progress.isRunning = false
+                        progress.isCancelled = true
+                        progress.message = "Indexing cancelled — kept \(progress.indexed) files"
+                        onProgress(progress)
+                        await io.endIndexWalk()
+                        throw LocalReadError.cancelled
+                    }
+
+                    progress.currentPath = file.entry.relativePath
+                    try ensureTransaction()
+                    do {
+                        let status = try insertWalkFile(driveID: driveID, file: file)
+                        if status.hasPrefix("skipped") {
+                            progress.skipped += 1
+                        } else if status == "error" {
+                            progress.errors += 1
+                        } else {
+                            progress.indexed += 1
+                        }
+                        if let readError = file.readError {
+                            progress.lastError = readError
+                            // Metadata was still written; surface diagnostic without failing the row.
+                        }
+                    } catch {
+                        progress.errors += 1
+                        progress.lastError = "\(file.entry.relativePath): \(error.localizedDescription)"
+                    }
+                    pendingInTransaction += 1
+                    progress.scanned = progress.indexed + progress.skipped + progress.errors
+                    // Force the first update so the Local Index card leaves "Indexed files: 0" immediately.
+                    emitProgress(force: progress.scanned == 1)
+
+                    if pendingInTransaction >= Self.commitBatchSize {
+                        try commitTransaction()
+                        // Emit after each commit so Indexed files climbs immediately.
+                        emitProgress(force: true)
+                    }
+                }
+
+                if batch.done {
+                    break
+                }
+            }
+
+            try commitTransaction()
+            try markIndexed(driveID: driveID)
+            progress.isRunning = false
+            progress.currentPath = nil
+            progress.message = "Indexed \(progress.indexed) files"
+            if let lastError = progress.lastError {
+                progress.message += " · last issue: \(lastError)"
+            }
+            onProgress(progress)
+            await io.endIndexWalk()
+        } catch LocalReadError.cancelled {
+            if transactionOpen {
+                try? commitTransaction()
+            }
+            await io.endIndexWalk()
+            throw LocalReadError.cancelled
+        } catch {
+            if transactionOpen {
+                try? db.exec("ROLLBACK;")
+                transactionOpen = false
+            }
+            progress.isRunning = false
+            progress.lastError = error.localizedDescription
+            progress.message = "Indexing failed: \(error.localizedDescription)"
+            onProgress(progress)
+            await io.endIndexWalk()
+            throw error
+        }
     }
 
     func searchFilenames(query: String, limit: Int = 40) throws -> [IndexHit] {
@@ -447,7 +522,6 @@ actor DriveIndexer {
         return value
     }
 
-
     private func clearFiles(for driveID: String) throws {
         // FTS content mirrors files via external content table linkage by rowid.
         try db.exec("DELETE FROM files_fts;")
@@ -457,12 +531,9 @@ actor DriveIndexer {
         _ = try db.step(statement)
     }
 
-    private func indexOne(
-        driveID: String,
-        entry: DriveEntry,
-        root: URL,
-        io: DriveIOActor
-    ) async throws -> String {
+    @discardableResult
+    private func insertWalkFile(driveID: String, file: IndexWalkFile) throws -> String {
+        let entry = file.entry
         let ext = (entry.name as NSString).pathExtension.lowercased()
         let modified = entry.modifiedAt.map { ISO8601DateFormatter().string(from: $0) }
         let insertSQL = """
@@ -484,31 +555,8 @@ actor DriveIndexer {
             try db.bindNull(statement, index: 6)
         }
 
-        var status = "indexed_metadata"
-        var excerpt: String?
-
-        do {
-            if PathSafety.textExtensions.contains(ext) {
-                let approved = try await io.readExcerpt(relativePath: entry.relativePath)
-                excerpt = approved.text
-                status = "indexed_text"
-            } else if ext == "pdf" {
-                let url = try await io.absoluteURL(forRelativePath: entry.relativePath)
-                excerpt = try ApprovedExcerptReader.extractPDFText(
-                    fileURL: url,
-                    approvedRoot: root
-                )
-                status = "indexed_text"
-            } else {
-                status = "skipped_binary"
-            }
-        } catch LocalReadError.unreadableText {
-            status = "skipped_binary"
-        } catch LocalReadError.emptyFile {
-            status = "indexed_metadata"
-        } catch {
-            status = "error"
-        }
+        let status = file.indexedStatus
+        let excerpt = file.textExcerpt
 
         try db.bindText(statement, index: 7, value: status)
         if let excerpt {

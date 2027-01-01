@@ -4,7 +4,10 @@ import PDFKit
 
 /// Bounded, root-confined local reads. Never accepts a remote path.
 enum ApprovedExcerptReader {
+    /// Chat / user-approved excerpt cap.
     static let maximumBytes = 16_384
+    /// Indexer FTS5 body cap — large enough for useful search, small enough to avoid stalls.
+    static let indexMaximumBytes = 262_144
     static let allowedExtensions = PathSafety.textExtensions
 
     static func read(
@@ -28,12 +31,13 @@ enum ApprovedExcerptReader {
             throw LocalReadError.invalidFile
         }
 
+        // User-approved chat reads still go through coordination when available, but we
+        // never block forever: fall back to the direct bounded path on coordinator failure.
         var coordinationError: NSError?
         var result: Result<ApprovedExcerpt, Error>?
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordinationError) { coordinatedURL in
             result = Result {
-                // Re-validate the coordinated URL — File Coordination may replace it.
                 guard PathSafety.isStrictlyContained(file: coordinatedURL, within: approvedRoot) else {
                     throw LocalReadError.outsideRoot
                 }
@@ -47,18 +51,73 @@ enum ApprovedExcerptReader {
                 return try readOpenedFile(
                     coordinatedURL,
                     displayName: fileURL.lastPathComponent,
-                    relativePath: displayRelative
+                    relativePath: displayRelative,
+                    maximumBytes: maximumBytes
                 )
             }
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw LocalReadError.inaccessible }
-        return try result.get()
+        if let result {
+            return try result.get()
+        }
+        // Coordinator returned no work unit (can happen on some FileProvider volumes).
+        // Fall through to the non-stalling direct path used by the indexer.
+        _ = coordinationError
+        let displayRelative = relativePath
+            ?? ((try? PathSafety.relativePath(for: fileURL, root: approvedRoot)) ?? fileURL.lastPathComponent)
+        return try readOpenedFile(
+            fileURL,
+            displayName: fileURL.lastPathComponent,
+            relativePath: displayRelative,
+            maximumBytes: maximumBytes
+        )
+    }
+
+    /// Direct bounded read for the indexer — never uses `NSFileCoordinator`, which can
+    /// deadlock / stall on external USB-C FileProvider volumes during recursive walks.
+    static func readForIndex(
+        fileURL: URL,
+        approvedRoot: URL,
+        relativePath: String? = nil,
+        maximumBytes: Int = indexMaximumBytes
+    ) throws -> ApprovedExcerpt {
+        guard fileURL.isFileURL, approvedRoot.isFileURL else {
+            throw LocalReadError.outsideRoot
+        }
+        let ext = fileURL.pathExtension.lowercased()
+        guard allowedExtensions.contains(ext) else {
+            throw LocalReadError.unsupportedType
+        }
+        // Prefer non-resolving containment for USB FileProvider trees; we verify regular
+        // file + reject symlinks via open(O_NOFOLLOW) + fstat below.
+        guard PathSafety.isContainedSkippingSymlinkResolution(file: fileURL, within: approvedRoot)
+                || PathSafety.isStrictlyContained(file: fileURL, within: approvedRoot) else {
+            throw LocalReadError.outsideRoot
+        }
+
+        let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw LocalReadError.invalidFile
+        }
+
+        let displayRelative = relativePath
+            ?? ((try? PathSafety.relativePath(for: fileURL, root: approvedRoot, resolveSymlinks: false))
+                ?? fileURL.lastPathComponent)
+        return try readOpenedFile(
+            fileURL,
+            displayName: fileURL.lastPathComponent,
+            relativePath: displayRelative,
+            maximumBytes: maximumBytes
+        )
     }
 
     /// Bounded PDF text extraction for indexing (not used for the approved chat excerpt path).
-    static func extractPDFText(fileURL: URL, approvedRoot: URL, maxBytes: Int = maximumBytes) throws -> String {
-        guard PathSafety.isStrictlyContained(file: fileURL, within: approvedRoot) else {
+    static func extractPDFText(
+        fileURL: URL,
+        approvedRoot: URL,
+        maxBytes: Int = indexMaximumBytes
+    ) throws -> String {
+        guard PathSafety.isContainedSkippingSymlinkResolution(file: fileURL, within: approvedRoot)
+                || PathSafety.isStrictlyContained(file: fileURL, within: approvedRoot) else {
             throw LocalReadError.outsideRoot
         }
         let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
@@ -85,7 +144,8 @@ enum ApprovedExcerptReader {
     private static func readOpenedFile(
         _ url: URL,
         displayName: String,
-        relativePath: String
+        relativePath: String,
+        maximumBytes: Int
     ) throws -> ApprovedExcerpt {
         // O_NOFOLLOW blocks a final-component symlink swap; O_NONBLOCK avoids FIFO hang;
         // fstat verifies a regular file before reading.
@@ -107,15 +167,16 @@ enum ApprovedExcerptReader {
             _ = fcntl(descriptor, F_SETFL, currentFlags & ~O_NONBLOCK)
         }
 
+        let cap = max(1, maximumBytes)
         var read = Data()
-        while read.count < maximumBytes + 1 {
-            let next = try handle.read(upToCount: maximumBytes + 1 - read.count) ?? Data()
+        while read.count < cap + 1 {
+            let next = try handle.read(upToCount: cap + 1 - read.count) ?? Data()
             if next.isEmpty { break }
             read.append(next)
         }
         guard !read.isEmpty else { throw LocalReadError.emptyFile }
-        let isTruncated = read.count > maximumBytes
-        let prefix = Data(read.prefix(maximumBytes))
+        let isTruncated = read.count > cap
+        let prefix = Data(read.prefix(cap))
         guard !prefix.contains(0) else { throw LocalReadError.unreadableText }
 
         let trims: ClosedRange<Int> = isTruncated ? 0...3 : 0...0

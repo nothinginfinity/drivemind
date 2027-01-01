@@ -41,4 +41,23 @@ final class PathSafetyTests: XCTestCase {
         XCTAssertFalse(PathSafety.isStrictlyContained(file: secret, within: root))
         try? FileManager.default.removeItem(at: base)
     }
+
+    func testNonResolvingContainmentMatchesStandardizedPaths() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dm-nors-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("a.txt")
+        try Data("x".utf8).write(to: file)
+        XCTAssertTrue(PathSafety.isContainedSkippingSymlinkResolution(file: file, within: root))
+        XCTAssertFalse(PathSafety.isContainedSkippingSymlinkResolution(file: root, within: root))
+    }
+
+    func testSkipDirectoryHelpers() {
+        XCTAssertTrue(PathSafety.shouldSkipDirectoryName(".Trashes"))
+        XCTAssertTrue(PathSafety.shouldSkipDirectoryName(".fseventsd"))
+        XCTAssertTrue(PathSafety.shouldSkipDirectoryName("node_modules"))
+        XCTAssertTrue(PathSafety.looksLikeVolumeUUID("44E8AB10-C548-44F3-BE04-E6D84A28CC98"))
+        XCTAssertFalse(PathSafety.looksLikeVolumeUUID("Samsung SSD"))
+    }
 }

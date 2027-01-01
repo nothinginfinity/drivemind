@@ -1,19 +1,54 @@
 import Foundation
 
+/// Candidate discovered during a streaming index walk, with optional pre-read text.
+struct IndexWalkFile: Sendable {
+    let entry: DriveEntry
+    let textExcerpt: String?
+    let indexedStatus: String
+    let readError: String?
+}
+
 /// All security-scoped file I/O and NSFileCoordinator work runs off the main actor.
 actor DriveIOActor {
     static let bookmarkKey = "drivemind.r1a.folderBookmark"
     static let listingCap = 200
+    /// Files pulled per batch so the actor can release between SQLite commits / UI updates.
+    static let indexBatchSize = 40
+    static let indexTextByteCap = ApprovedExcerptReader.indexMaximumBytes
 
     private var rootURL: URL?
     private var isAccessing = false
+
+    /// Stateful enumerator kept between `pullIndexBatch` calls so we never pre-scan the whole tree.
+    private var indexEnumerator: FileManager.DirectoryEnumerator?
+    private var indexWalkRoot: URL?
+    private var indexWalkError: String?
 
     var hasActiveRoot: Bool { rootURL != nil }
 
     func currentRoot() -> URL? { rootURL }
 
     func folderLabel() -> String? {
-        rootURL?.lastPathComponent
+        guard let rootURL else { return nil }
+        return Self.displayName(for: rootURL)
+    }
+
+    /// Prefer localized / volume name when the last path component is a raw volume UUID.
+    static func displayName(for url: URL) -> String {
+        let last = url.lastPathComponent
+        guard PathSafety.looksLikeVolumeUUID(last) else { return last }
+        if let values = try? url.resourceValues(forKeys: [.volumeNameKey, .localizedNameKey]) {
+            if let volume = values.volumeName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !volume.isEmpty {
+                return volume
+            }
+            if let localized = values.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !localized.isEmpty,
+               !PathSafety.looksLikeVolumeUUID(localized) {
+                return localized
+            }
+        }
+        return last
     }
 
     func hasSavedBookmark() -> Bool {
@@ -23,6 +58,7 @@ actor DriveIOActor {
     /// Grants a new folder. Releases any previous scope first.
     func selectFolder(_ url: URL) throws -> (label: String, bookmarkSaved: Bool) {
         releaseScope()
+        endIndexWalk()
         guard url.isFileURL else { throw LocalReadError.inaccessible }
 
         // Document-picker URLs typically return true. Already-accessible URLs (unit tests,
@@ -59,7 +95,7 @@ actor DriveIOActor {
         } catch {
             bookmarkSaved = false
         }
-        return (url.lastPathComponent, bookmarkSaved)
+        return (Self.displayName(for: url), bookmarkSaved)
     }
 
     /// Attempts to restore the saved bookmark without deleting it on transient failure.
@@ -75,6 +111,7 @@ actor DriveIOActor {
             isAccessing = false
             self.rootURL = nil
         }
+        endIndexWalk()
 
         var stale = false
         let url: URL
@@ -116,10 +153,11 @@ actor DriveIOActor {
                 UserDefaults.standard.set(refreshed, forKey: Self.bookmarkKey)
             }
         }
-        return url.lastPathComponent
+        return Self.displayName(for: url)
     }
 
     func disconnect(clearBookmark: Bool) {
+        endIndexWalk()
         releaseScope()
         if clearBookmark {
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
@@ -164,6 +202,7 @@ actor DriveIOActor {
         for url in urls {
             let name = url.lastPathComponent
             guard !name.hasPrefix(".") else { continue }
+            if PathSafety.shouldSkipDirectoryName(name) { continue }
 
             // Per-entry failures must not kill the whole listing.
             guard let resource = try? url.resourceValues(
@@ -237,11 +276,10 @@ actor DriveIOActor {
         )
     }
 
-    /// Enumerates regular files recursively for indexing. Skips symlinks.
-    func enumerateFilesForIndex(
-        isCancelled: @escaping @Sendable () -> Bool
-    ) throws -> [DriveEntry] {
+    /// Starts a streaming index walk. Must be paired with `pullIndexBatch` / `endIndexWalk`.
+    func beginIndexWalk() throws {
         guard let rootURL else { throw LocalReadError.notConnected }
+        endIndexWalk()
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [
@@ -255,53 +293,118 @@ actor DriveIOActor {
         ) else {
             throw LocalReadError.inaccessible
         }
+        indexEnumerator = enumerator
+        indexWalkRoot = rootURL
+        indexWalkError = nil
+    }
 
-        var results: [DriveEntry] = []
-        while let next = enumerator.nextObject() as? URL {
+    /// Pulls up to `limit` indexable files, reading bounded UTF-8 text inline (no NSFileCoordinator).
+    /// Returns `done == true` when the walk is finished. Releases the actor between batches so
+    /// the indexer can commit SQLite and update UI without holding I/O.
+    func pullIndexBatch(
+        limit: Int = indexBatchSize,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) throws -> (files: [IndexWalkFile], done: Bool, lastError: String?) {
+        guard let rootURL = indexWalkRoot ?? rootURL else { throw LocalReadError.notConnected }
+        guard let enumerator = indexEnumerator else {
+            return ([], true, indexWalkError)
+        }
+
+        var batch: [IndexWalkFile] = []
+        let cap = max(1, limit)
+
+        while batch.count < cap {
             if isCancelled() { throw LocalReadError.cancelled }
+            guard let next = enumerator.nextObject() as? URL else {
+                endIndexWalk()
+                return (batch, true, indexWalkError)
+            }
+
             let name = next.lastPathComponent
-            if name.hasPrefix(".") {
+            if PathSafety.shouldSkipDirectoryName(name) {
                 enumerator.skipDescendants()
                 continue
             }
 
-            guard let resource = try? next.resourceValues(
-                forKeys: [
-                    .isRegularFileKey,
-                    .isDirectoryKey,
-                    .isSymbolicLinkKey,
-                    .fileSizeKey,
-                    .contentModificationDateKey
-                ]
-            ) else { continue }
+            let resource: URLResourceValues
+            do {
+                resource = try next.resourceValues(
+                    forKeys: [
+                        .isRegularFileKey,
+                        .isDirectoryKey,
+                        .isSymbolicLinkKey,
+                        .fileSizeKey,
+                        .contentModificationDateKey
+                    ]
+                )
+            } catch {
+                indexWalkError = "Scan error at \(name): \(error.localizedDescription)"
+                continue
+            }
 
             if resource.isSymbolicLink == true {
-                // Do not follow symlink directories.
                 if resource.isDirectory == true {
                     enumerator.skipDescendants()
                 }
                 continue
             }
 
-            if resource.isDirectory == true { continue }
+            if resource.isDirectory == true {
+                // Explicit heavy-folder skip even when not dot-prefixed (e.g. node_modules).
+                if PathSafety.shouldSkipDirectoryName(name) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
             guard resource.isRegularFile == true else { continue }
 
             let ext = next.pathExtension.lowercased()
             guard PathSafety.indexableExtensions.contains(ext) else { continue }
-            guard PathSafety.isStrictlyContained(file: next, within: rootURL) else { continue }
-
-            guard let relative = try? PathSafety.relativePath(for: next, root: rootURL) else {
+            guard PathSafety.isContainedSkippingSymlinkResolution(file: next, within: rootURL) else {
                 continue
             }
-            results.append(
-                DriveEntry(
-                    relativePath: relative,
-                    name: name,
-                    isDirectory: false,
-                    sizeBytes: Int64(resource.fileSize ?? 0),
-                    modifiedAt: resource.contentModificationDate
-                )
+
+            let relative: String
+            do {
+                relative = try PathSafety.relativePath(for: next, root: rootURL, resolveSymlinks: false)
+            } catch {
+                indexWalkError = "Path error at \(name): \(error.localizedDescription)"
+                continue
+            }
+
+            let entry = DriveEntry(
+                relativePath: relative,
+                name: name,
+                isDirectory: false,
+                sizeBytes: Int64(resource.fileSize ?? 0),
+                modifiedAt: resource.contentModificationDate
             )
+            batch.append(readIndexCandidate(entry: entry, fileURL: next, root: rootURL))
+        }
+
+        return (batch, false, indexWalkError)
+    }
+
+    func endIndexWalk() {
+        indexEnumerator = nil
+        indexWalkRoot = nil
+    }
+
+    func lastIndexWalkError() -> String? { indexWalkError }
+
+    /// Legacy helper used by older tests — still streams internally, never materializes
+    /// `enumerator.allObjects`. Prefer `beginIndexWalk` + `pullIndexBatch` for production.
+    func enumerateFilesForIndex(
+        isCancelled: @escaping @Sendable () -> Bool
+    ) throws -> [DriveEntry] {
+        try beginIndexWalk()
+        defer { endIndexWalk() }
+        var results: [DriveEntry] = []
+        while true {
+            let batch = try pullIndexBatch(limit: Self.indexBatchSize, isCancelled: isCancelled)
+            results.append(contentsOf: batch.files.map(\.entry))
+            if batch.done { break }
         }
         return results
     }
@@ -309,6 +412,67 @@ actor DriveIOActor {
     func absoluteURL(forRelativePath relativePath: String) throws -> URL {
         guard let rootURL else { throw LocalReadError.notConnected }
         return try PathSafety.resolveChild(root: rootURL, relativePath: relativePath)
+    }
+
+    private func readIndexCandidate(entry: DriveEntry, fileURL: URL, root: URL) -> IndexWalkFile {
+        let ext = (entry.name as NSString).pathExtension.lowercased()
+        do {
+            if PathSafety.textExtensions.contains(ext) {
+                let approved = try ApprovedExcerptReader.readForIndex(
+                    fileURL: fileURL,
+                    approvedRoot: root,
+                    relativePath: entry.relativePath,
+                    maximumBytes: Self.indexTextByteCap
+                )
+                return IndexWalkFile(
+                    entry: entry,
+                    textExcerpt: approved.text,
+                    indexedStatus: "indexed_text",
+                    readError: nil
+                )
+            }
+            if ext == "pdf" {
+                let text = try ApprovedExcerptReader.extractPDFText(
+                    fileURL: fileURL,
+                    approvedRoot: root,
+                    maxBytes: Self.indexTextByteCap
+                )
+                return IndexWalkFile(
+                    entry: entry,
+                    textExcerpt: text,
+                    indexedStatus: "indexed_text",
+                    readError: nil
+                )
+            }
+            return IndexWalkFile(
+                entry: entry,
+                textExcerpt: nil,
+                indexedStatus: "skipped_binary",
+                readError: nil
+            )
+        } catch LocalReadError.unreadableText {
+            return IndexWalkFile(
+                entry: entry,
+                textExcerpt: nil,
+                indexedStatus: "skipped_binary",
+                readError: nil
+            )
+        } catch LocalReadError.emptyFile {
+            return IndexWalkFile(
+                entry: entry,
+                textExcerpt: nil,
+                indexedStatus: "indexed_metadata",
+                readError: nil
+            )
+        } catch {
+            // Metadata is still indexed; surface the read error for the Local Index card.
+            return IndexWalkFile(
+                entry: entry,
+                textExcerpt: nil,
+                indexedStatus: "indexed_metadata",
+                readError: "\(entry.relativePath): \(error.localizedDescription)"
+            )
+        }
     }
 
     private func releaseScope() {

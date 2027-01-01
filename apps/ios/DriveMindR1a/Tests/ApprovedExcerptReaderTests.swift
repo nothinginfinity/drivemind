@@ -86,6 +86,21 @@ final class ApprovedExcerptReaderTests: XCTestCase {
         XCTAssertEqual(String(data: bounded, encoding: .utf8)?.count, 16_383)
     }
 
+    func testReadForIndexCapsLargeFilesWithoutCoordinator() throws {
+        let cap = ApprovedExcerptReader.indexMaximumBytes
+        let url = root.appendingPathComponent("huge.json")
+        try Data(repeating: 0x62, count: cap + 8_192).write(to: url)
+
+        let excerpt = try ApprovedExcerptReader.readForIndex(
+            fileURL: url,
+            approvedRoot: root,
+            relativePath: "huge.json"
+        )
+        XCTAssertTrue(excerpt.isTruncated)
+        XCTAssertEqual(excerpt.utf8Bytes, cap)
+        XCTAssertLessThanOrEqual(excerpt.text.utf8.count, cap)
+    }
+
     private func write(_ name: String, byteCount: Int, fill: UInt8) throws {
         let url = root.appendingPathComponent(name)
         try Data(repeating: fill, count: byteCount).write(to: url)

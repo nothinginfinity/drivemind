@@ -4,14 +4,14 @@ Local-first iPhone app for chatting with a user-approved external drive folder u
 
 ## Highlights
 - **Hardened drive layer**: background-actor I/O, balanced security-scoped start/stop, bookmark retained when the SSD is unplugged, explicit **Reconnect**, Unicode/case-safe path confinement, symlink rejection (`O_NOFOLLOW` + metadata), bounded UTF-8 reads (16,384 bytes).
-- **Local FTS5 index**: recursive metadata + text indexer in the app container (`.txt` `.md` `.json` `.csv` `.log`, bounded PDFKit extraction for `.pdf`), with progress / cancel / re-index.
+- **Local FTS5 index**: streaming recursive metadata + text indexer in the app container (`.txt` `.md` `.json` `.csv` `.log`, ~256 KB capped FTS extraction, bounded PDFKit for `.pdf`). Batched SQLite commits, live progress, cancel keeps partial rows; skips dot/system/heavy folders on USB-C FileProvider volumes.
 - **On-device chat tools**: `drive_stats`, `list_folders`, `search_filenames`, `search_text`, `largest_files`, `recent_files`, `folder_summary`, `read_file_excerpt`, `add_to_bundle`.
 - **Live drive map**: compact index summary injected into chat system instructions on session start / index refresh.
 - **Chat UX**: interactive keyboard dismiss, tap-outside dismiss, keyboard Done toolbar, prompt chips, clickable file chips, Local / Cloud Brain toggle.
 - **Slop Talk v2 handoff**: Settings / Connections stores base URL + Keychain bearer token; Bundle Drawer **Send to Slop Chat** POSTs distilled JSON to `/api/import/bundle`.
 - **Optional Cloud Brain (BYOK)**: OpenAI-compatible Chat Completions with the same local tools; only bounded tool outputs leave the device. API key in Keychain.
 - **App Intents**: `SearchDriveIntent`, `ReadFileExcerptIntent`, `BuildDistilledBundleIntent` + Shortcuts provider.
-- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.2.0`, App Icon, launch screen, export-compliance key.
+- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.2.1`, App Icon, launch screen, export-compliance key.
 
 ## Unsigned CI (macOS 26 / Xcode 26)
 ```sh

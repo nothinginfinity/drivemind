@@ -6,22 +6,53 @@ enum PathSafety {
     static let textExtensions: Set<String> = ["txt", "md", "json", "csv", "log"]
     static let indexableExtensions: Set<String> = textExtensions.union(["pdf"])
 
+    /// Dot / system / heavy directories that must never be crawled on USB FileProvider volumes.
+    static let skippedDirectoryNames: Set<String> = [
+        ".spotlight-v100",
+        ".trashes",
+        ".fseventsd",
+        ".git",
+        ".temporaryitems",
+        ".documentrevisions-v100",
+        ".trash",
+        "node_modules",
+        ".svn",
+        ".hg",
+        "__macosx"
+    ]
+
     /// NFC + lowercase comparison key. External volumes are typically case-insensitive.
     static func normalizedComparablePath(_ path: String) -> String {
         path.precomposedStringWithCanonicalMapping.lowercased()
     }
 
+    /// Standardize without resolving symlinks. Prefer this on external FileProvider /
+    /// USB-C volumes — `resolvingSymlinksInPath()` can stall indefinitely there.
+    static func standardizedURL(_ url: URL) -> URL {
+        url.standardizedFileURL
+    }
+
     static func normalizedURL(_ url: URL) -> URL {
+        // Keep symlink resolution for security-critical chat reads; callers that walk
+        // large external trees should use `isContainedSkippingSymlinkResolution`.
         url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     /// Returns true when `file` is strictly inside `root` after symlink resolution.
     static func isStrictlyContained(file: URL, within root: URL) -> Bool {
-        let rootURL = normalizedURL(root)
-        let fileURL = normalizedURL(file)
-        let rootKey = normalizedComparablePath(rootURL.path)
-        let fileKey = normalizedComparablePath(fileURL.path)
-        guard fileKey != rootKey else { return false }
+        isContained(file: normalizedURL(file), within: normalizedURL(root), allowEqual: false)
+    }
+
+    /// Containment check that avoids `resolvingSymlinksInPath()` — safe when the caller
+    /// has already rejected symbolic links via resource values / `O_NOFOLLOW`.
+    static func isContainedSkippingSymlinkResolution(file: URL, within root: URL) -> Bool {
+        isContained(file: standardizedURL(file), within: standardizedURL(root), allowEqual: false)
+    }
+
+    private static func isContained(file: URL, within root: URL, allowEqual: Bool) -> Bool {
+        let rootKey = normalizedComparablePath(root.path)
+        let fileKey = normalizedComparablePath(file.path)
+        if fileKey == rootKey { return allowEqual }
         let prefix = rootKey.hasSuffix("/") ? rootKey : rootKey + "/"
         return fileKey.hasPrefix(prefix)
     }
@@ -66,8 +97,13 @@ enum PathSafety {
     }
 
     static func relativePath(for file: URL, root: URL) throws -> String {
-        let rootURL = normalizedURL(root)
-        let fileURL = normalizedURL(file)
+        try relativePath(for: file, root: root, resolveSymlinks: true)
+    }
+
+    /// Relative path helper. Set `resolveSymlinks` to false when walking USB FileProvider trees.
+    static func relativePath(for file: URL, root: URL, resolveSymlinks: Bool) throws -> String {
+        let rootURL = resolveSymlinks ? normalizedURL(root) : standardizedURL(root)
+        let fileURL = resolveSymlinks ? normalizedURL(file) : standardizedURL(file)
         let rootPath = rootURL.path
         let filePath = fileURL.path
         let rootKey = normalizedComparablePath(rootPath)
@@ -79,6 +115,18 @@ enum PathSafety {
         let prefixCount = rootPath.count + (rootPath.hasSuffix("/") ? 0 : 1)
         let relative = String(filePath.dropFirst(prefixCount))
         return try sanitizeRelativePath(relative)
+    }
+
+    /// True when a directory name should be skipped during recursive indexing.
+    static func shouldSkipDirectoryName(_ name: String) -> Bool {
+        if name.hasPrefix(".") { return true }
+        return skippedDirectoryNames.contains(name.lowercased())
+    }
+
+    /// Detects FileProvider volume UUID folder names such as `44E8AB10-C548-…`.
+    static func looksLikeVolumeUUID(_ name: String) -> Bool {
+        let pattern = #"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"#
+        return name.range(of: pattern, options: .regularExpression) != nil
     }
 
     /// Uses Darwin `realpath` when available for an additional containment check.
