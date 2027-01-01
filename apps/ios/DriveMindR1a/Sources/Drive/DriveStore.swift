@@ -70,7 +70,8 @@ final class DriveStore: ObservableObject {
             do {
                 let result = try await io.selectFolder(url)
                 folderLabel = result.label
-                hasBookmark = result.bookmarkSaved || (await io.hasSavedBookmark())
+                let savedBookmark = await io.hasSavedBookmark()
+                hasBookmark = result.bookmarkSaved || savedBookmark
                 connectionState = .connected
                 currentRelativePath = ""
                 statusText = "Local folder accessible"
@@ -96,8 +97,9 @@ final class DriveStore: ObservableObject {
                 statusText = "Local folder accessible"
                 await refreshListing()
             } catch {
-                connectionState = await io.hasSavedBookmark() ? .bookmarkSavedDriveMissing : .disconnected
-                hasBookmark = await io.hasSavedBookmark()
+                let saved = await io.hasSavedBookmark()
+                connectionState = saved ? .bookmarkSavedDriveMissing : .disconnected
+                hasBookmark = saved
                 statusText = "Reconnect failed. Plug in the drive or choose the folder again."
             }
         }
@@ -134,7 +136,8 @@ final class DriveStore: ObservableObject {
             }
         } catch {
             // Keep bookmark; mark missing so Reconnect remains available.
-            connectionState = await io.hasSavedBookmark() ? .bookmarkSavedDriveMissing : .disconnected
+            let saved = await io.hasSavedBookmark()
+            connectionState = saved ? .bookmarkSavedDriveMissing : .disconnected
             entries = []
             statusText = "Drive unavailable or permission expired. Use Reconnect or re-select in Files."
         }

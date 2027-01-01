@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Incremental local SQLite FTS5 + metadata indexer stored in the app container.
 actor DriveIndexer {
