@@ -40,63 +40,513 @@ jobs:
       - name: Write App Store Connect API key
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
+          ASC_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          ASC_ISSUER_ID="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          TEAM_ID="$(printf '%s' "$TEAM_ID" | tr -d '[:space:]')"
+          test -n "$ASC_KEY_ID"
+          test -n "$ASC_ISSUER_ID"
+          test -n "$TEAM_ID"
+          case "$ASC_KEY_ID" in
+            *[!A-Z0-9]*|"") echo "::error::ASC_KEY_ID must be alphanumeric Key ID"; exit 1 ;;
+          esac
+          case "$ASC_ISSUER_ID" in
+            *[!0-9a-fA-F-]*|"") echo "::error::ASC_ISSUER_ID must be a UUID Issuer ID"; exit 1 ;;
+          esac
+          case "$TEAM_ID" in
+            *[!A-Z0-9]*|"") echo "::error::APPLE_TEAM_ID must be a 10-char Team ID"; exit 1 ;;
+          esac
+          {
+            echo "ASC_KEY_ID=$ASC_KEY_ID"
+            echo "ASC_ISSUER_ID=$ASC_ISSUER_ID"
+            echo "APPLE_TEAM_ID=$TEAM_ID"
+          } >> "$GITHUB_ENV"
+
           umask 077
-          mkdir -p "$RUNNER_TEMP/asc"
-          KEY_FILE="$RUNNER_TEMP/asc/AuthKey.p8"
-          # Accept raw PEM, PEM with literal "\n" / CRLF, or base64-encoded PEM
+          mkdir -p "$HOME/.appstoreconnect/private_keys" "$RUNNER_TEMP/asc"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           if printf '%s' "$ASC_KEY_P8" | grep -q 'BEGIN'; then
             printf '%s' "$ASC_KEY_P8" | tr -d '\r' | sed 's/\\n/\n/g' > "$KEY_FILE"
           else
             printf '%s' "$ASC_KEY_P8" | tr -d '\r\n ' | base64 -D > "$KEY_FILE"
           fi
           [ -n "$(tail -c1 "$KEY_FILE")" ] && echo >> "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          cp "$KEY_FILE" "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8"
           if ! head -1 "$KEY_FILE" | grep -q '^-----BEGIN PRIVATE KEY-----$'; then
             echo "::error::ASC_KEY_P8 secret is not a valid .p8 PEM (expected '-----BEGIN PRIVATE KEY-----')"
             exit 1
           fi
+          if ! tail -1 "$KEY_FILE" | grep -q '^-----END PRIVATE KEY-----$'; then
+            echo "::error::ASC_KEY_P8 secret is missing the '-----END PRIVATE KEY-----' footer"
+            exit 1
+          fi
+          echo "ASC_KEY_FILE=$KEY_FILE" >> "$GITHUB_ENV"
 
-      - name: Archive (automatic signing via ASC API key)
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      # Xcode 26 cloud signing via -authenticationKey* still fails on accountless
+      # runners ("No Account for Team") even with an Admin key. Mint an ephemeral
+      # Apple Distribution cert + App Store profile through the ASC API instead,
+      # import into a temp keychain, manually sign, then revoke the cert on cleanup.
+      - name: Prepare ASC signing assets (ephemeral Distribution cert + profile)
         run: |
-          test -n "$ASC_KEY_ID"
-          test -n "$ASC_ISSUER_ID"
-          test -n "$TEAM_ID"
+          xcrun altool --list-apps --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install -q 'PyJWT[crypto]' 'cryptography'
+          "$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
+          import base64, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+
+          import jwt
+          from cryptography import x509
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          from cryptography.x509.oid import NameOID
+
+          BUNDLE_ID = "com.jarededwards.drivemind"
+          PROFILE_NAME = "DriveMind CI App Store"
+          ASC_DIR = Path(os.environ["RUNNER_TEMP"]) / "asc"
+          ASC_DIR.mkdir(parents=True, exist_ok=True)
+
+          key_id = os.environ["ASC_KEY_ID"]
+          issuer = os.environ["ASC_ISSUER_ID"]
+          with open(os.environ["ASC_KEY_FILE"], "r", encoding="utf-8") as f:
+              api_key = f.read()
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": issuer, "iat": now, "exp": now + 20 * 60, "aud": "appstoreconnect-v1"},
+              api_key,
+              algorithm="ES256",
+              headers={"kid": key_id, "typ": "JWT"},
+          )
+          if isinstance(token, bytes):
+              token = token.decode("ascii")
+
+          def call(method: str, path: str, body=None):
+              data = None if body is None else json.dumps(body).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://api.appstoreconnect.apple.com{path}",
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/json",
+                      **({"Content-Type": "application/json"} if body is not None else {}),
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      raw = resp.read()
+                      return resp.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode("utf-8", errors="replace")
+                  try:
+                      parsed = json.loads(raw)
+                  except Exception:
+                      parsed = raw
+                  return e.code, parsed
+
+          def fail(msg: str, detail=None):
+              print(f"::error::{msg}", file=sys.stderr)
+              if detail is not None:
+                  print(detail, file=sys.stderr)
+              sys.exit(1)
+
+          status, body = call("GET", "/v1/certificates?limit=1")
+          if status in (401, 403):
+              fail(
+                  f"ASC API key cannot access Certificates, Identifiers & Profiles (HTTP {status}). "
+                  "Use an Admin Team Key and update ASC_KEY_ID / ASC_KEY_P8."
+              )
+          if status != 200:
+              fail(f"Unexpected ASC certificates response HTTP {status}", body)
+          print("ASC certificates access: ok")
+
+          status, body = call(
+              "GET",
+              f"/v1/bundleIds?filter[identifier]={urllib.parse.quote(BUNDLE_ID)}&limit=5",
+          )
+          if status != 200:
+              fail(f"ASC bundleIds lookup failed HTTP {status}", body)
+          bundles = [
+              b for b in (body or {}).get("data", [])
+              if b.get("attributes", {}).get("identifier") == BUNDLE_ID
+          ]
+          if not bundles:
+              fail(
+                  f"Bundle ID {BUNDLE_ID} is not registered. "
+                  "Register it under Certificates, Identifiers & Profiles."
+              )
+          bundle_res_id = bundles[0]["id"]
+          print(f"ASC bundle ID {BUNDLE_ID}: ok")
+
+          # Remove prior CI profile so it can be recreated against this run's cert.
+          status, body = call(
+              "GET",
+              "/v1/profiles?filter[profileType]=IOS_APP_STORE&limit=200",
+          )
+          if status != 200:
+              fail(f"ASC profiles list failed HTTP {status}", body)
+          for profile in (body or {}).get("data", []):
+              if profile.get("attributes", {}).get("name") == PROFILE_NAME:
+                  pid = profile["id"]
+                  dstatus, dbody = call("DELETE", f"/v1/profiles/{pid}")
+                  if dstatus not in (204, 200):
+                      fail(f"Failed to delete old profile {PROFILE_NAME} HTTP {dstatus}", dbody)
+                  print(f"Deleted prior profile {PROFILE_NAME}")
+
+          private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          csr = (
+              x509.CertificateSigningRequestBuilder()
+              .subject_name(
+                  x509.Name([
+                      x509.NameAttribute(NameOID.COMMON_NAME, "DriveMind CI Distribution"),
+                      x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+                  ])
+              )
+              .sign(private_key, hashes.SHA256())
+          )
+          csr_pem = csr.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+
+          cert = None
+          last_detail = None
+          for cert_type in ("DISTRIBUTION", "IOS_DISTRIBUTION"):
+              status, body = call(
+                  "POST",
+                  "/v1/certificates",
+                  {
+                      "data": {
+                          "type": "certificates",
+                          "attributes": {
+                              "certificateType": cert_type,
+                              "csrContent": csr_pem,
+                          },
+                      }
+                  },
+              )
+              if status in (200, 201):
+                  cert = body["data"]
+                  print(f"Created {cert_type} certificate")
+                  break
+              last_detail = body
+              # 409 usually means certificate quota; surface a clear remediation.
+              if status == 409:
+                  fail(
+                      "Cannot create a new Apple Distribution certificate (HTTP 409). "
+                      "Revoke an unused DISTRIBUTION certificate in the Apple Developer portal "
+                      "(Certificates, Identifiers & Profiles), then re-run this workflow.",
+                      body,
+                  )
+          if cert is None:
+              fail("Failed to create DISTRIBUTION certificate", last_detail)
+
+          cert_id = cert["id"]
+          cert_der = base64.b64decode(cert["attributes"]["certificateContent"])
+          key_path = ASC_DIR / "dist.key.pem"
+          cert_path = ASC_DIR / "dist.cer"
+          key_path.write_bytes(
+              private_key.private_bytes(
+                  encoding=serialization.Encoding.PEM,
+                  format=serialization.PrivateFormat.PKCS8,
+                  encryption_algorithm=serialization.NoEncryption(),
+              )
+          )
+          key_path.chmod(0o600)
+          cert_path.write_bytes(cert_der)
+
+          # Persist cert id for always() revoke.
+          (ASC_DIR / "cert_id.txt").write_text(cert_id, encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"ASC_DIST_CERT_ID={cert_id}\n")
+
+          status, body = call(
+              "POST",
+              "/v1/profiles",
+              {
+                  "data": {
+                      "type": "profiles",
+                      "attributes": {
+                          "name": PROFILE_NAME,
+                          "profileType": "IOS_APP_STORE",
+                      },
+                      "relationships": {
+                          "bundleId": {
+                              "data": {"type": "bundleIds", "id": bundle_res_id}
+                          },
+                          "certificates": {
+                              "data": [{"type": "certificates", "id": cert_id}]
+                          },
+                      },
+                  }
+              },
+          )
+          if status not in (200, 201):
+              fail(f"Failed to create App Store profile HTTP {status}", body)
+          profile = body["data"]
+          profile_uuid = profile["attributes"]["uuid"]
+          profile_name = profile["attributes"]["name"]
+          profile_bytes = base64.b64decode(profile["attributes"]["profileContent"])
+          profile_path = ASC_DIR / "DriveMind_CI_App_Store.mobileprovision"
+          profile_path.write_bytes(profile_bytes)
+          print(f"Created profile {profile_name} ({profile_uuid})")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"ASC_PROFILE_NAME={profile_name}\n")
+              envf.write(f"ASC_PROFILE_UUID={profile_uuid}\n")
+              envf.write(f"ASC_PROFILE_PATH={profile_path}\n")
+              envf.write(f"ASC_DIST_KEY_PATH={key_path}\n")
+              envf.write(f"ASC_DIST_CERT_PATH={cert_path}\n")
+          PY
+
+      - name: Import Distribution identity into temp keychain
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/asc/signing.keychain-db"
+          KEYCHAIN_PW="$(uuidgen)"
+          echo "ASC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "ASC_KEYCHAIN_PW=$KEYCHAIN_PW" >> "$GITHUB_ENV"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          # Build a temporary PKCS12 from the ephemeral key+cert for import.
+          P12_PW="$(uuidgen)"
+          openssl x509 -inform DER -in "$ASC_DIST_CERT_PATH" -out "$RUNNER_TEMP/asc/dist.pem"
+          openssl pkcs12 -export \
+            -inkey "$ASC_DIST_KEY_PATH" \
+            -in "$RUNNER_TEMP/asc/dist.pem" \
+            -out "$RUNNER_TEMP/asc/dist.p12" \
+            -passout "pass:$P12_PW" \
+            -name "DriveMind CI Distribution"
+          rm -f "$RUNNER_TEMP/asc/dist.pem"
+          security import "$RUNNER_TEMP/asc/dist.p12" \
+            -P "$P12_PW" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/asc/dist.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security find-identity -v -p codesigning "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution"
+          # Xcode 16+/26 reads profiles from UserData; keep the legacy MobileDevice path too.
+          PROFILE_DEST_A="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          PROFILE_DEST_B="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DEST_A" "$PROFILE_DEST_B"
+          # Prefer the UUID embedded in the profile (not only the ASC API attribute).
+          PROFILE_PLIST="$RUNNER_TEMP/asc/profile.plist"
+          security cms -D -i "$ASC_PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PROFILE_PLIST")"
+          PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PROFILE_PLIST")"
+          PROFILE_TEAM="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")"
+          PROFILE_APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PROFILE_PLIST")"
+          # ASC-minted .mobileprovision files often omit ProfileType; infer App Store
+          # from missing ProvisionedDevices + get-task-allow false/absent.
+          PROFILE_TYPE="$(/usr/libexec/PlistBuddy -c 'Print :ProfileType' "$PROFILE_PLIST" 2>/dev/null || true)"
+          HAS_DEVICES=0
+          /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$PROFILE_PLIST" >/dev/null 2>&1 && HAS_DEVICES=1
+          GET_TASK_ALLOW="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$PROFILE_PLIST" 2>/dev/null || echo false)"
+          echo "Installed profile name=$PROFILE_NAME uuid=$PROFILE_UUID app_id=$PROFILE_APP_ID type=${PROFILE_TYPE:-none}"
+          # The ASC-minted cert/profile are authoritative for the team. A wrong
+          # APPLE_TEAM_ID repository variable previously made exportArchive look
+          # for profiles under a different team ("No iOS App Store profiles for
+          # team … are installed") even though the profile was on disk.
+          if [ -z "$PROFILE_TEAM" ]; then
+            echo "::error::Profile is missing TeamIdentifier"
+            exit 1
+          fi
+          if [ "$PROFILE_TEAM" != "$APPLE_TEAM_ID" ]; then
+            echo "::warning::APPLE_TEAM_ID var does not match signing profile TeamIdentifier ($PROFILE_TEAM); using the profile team for this run"
+          fi
+          if [ "$PROFILE_APP_ID" != "${PROFILE_TEAM}.com.jarededwards.drivemind" ]; then
+            echo "::error::Profile application-identifier ($PROFILE_APP_ID) does not match ${PROFILE_TEAM}.com.jarededwards.drivemind"
+            exit 1
+          fi
+          if [ "$HAS_DEVICES" -eq 1 ] || [ "$GET_TASK_ALLOW" = "true" ]; then
+            echo "::error::Profile looks like Development/Ad Hoc (devices=$HAS_DEVICES get-task-allow=$GET_TASK_ALLOW), need App Store"
+            exit 1
+          fi
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_A/${PROFILE_UUID}.mobileprovision"
+          cp "$ASC_PROFILE_PATH" "$PROFILE_DEST_B/${PROFILE_UUID}.mobileprovision"
+          {
+            echo "APPLE_TEAM_ID=$PROFILE_TEAM"
+            echo "ASC_PROFILE_UUID=$PROFILE_UUID"
+            echo "ASC_PROFILE_NAME=$PROFILE_NAME"
+          } >> "$GITHUB_ENV"
+          ls -la "$PROFILE_DEST_A" "$PROFILE_DEST_B"
+
+      # exportArchive's IDEProfileLocator still reports "No iOS App Store profiles …
+      # are installed" on accountless macos-26 runners even when the .mobileprovision
+      # is present under both UserData and MobileDevice paths. Keep the archive
+      # unsigned, then codesign + zip the IPA ourselves (no -exportArchive).
+      - name: Archive (unsigned; codesign packages IPA)
+        run: |
+          set -o pipefail
           xcodebuild archive \
             -project apps/ios/DriveMindR1a/DriveMindR1a.xcodeproj \
             -scheme DriveMindR1a \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             PRODUCT_BUNDLE_IDENTIFIER=com.jarededwards.drivemind \
+            INFOPLIST_KEY_CFBundleIconName=AppIcon \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
             MARKETING_VERSION=0.1.0 \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            | tee "$RUNNER_TEMP/archive.log"
+          grep -q "ARCHIVE SUCCEEDED" "$RUNNER_TEMP/archive.log"
 
-      - name: Export + upload to App Store Connect
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      - name: Codesign and package IPA
         run: |
-          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
-            /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
-            -exportOptionsPlist apps/ios/DriveMindR1a/ExportOptions.plist \
-            -exportPath "$RUNNER_TEMP/DriveMindExport" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          security unlock-keychain -p "$ASC_KEYCHAIN_PW" "$ASC_KEYCHAIN"
+          security list-keychains -d user -s "$ASC_KEYCHAIN" login.keychain-db
+          APP="$RUNNER_TEMP/DriveMind.xcarchive/Products/Applications/DriveMind.app"
+          test -d "$APP"
+          IDENTITY="$(security find-identity -v -p codesigning "$ASC_KEYCHAIN" | awk -F'"' '/Apple Distribution/{print $2; exit}')"
+          test -n "$IDENTITY"
+          echo "Signing with: $IDENTITY"
+          PROFILE_PLIST="$RUNNER_TEMP/asc/profile.plist"
+          if [ ! -f "$PROFILE_PLIST" ]; then
+            security cms -D -i "$ASC_PROFILE_PATH" > "$PROFILE_PLIST"
+          fi
+          /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$PROFILE_PLIST" \
+            > "$RUNNER_TEMP/asc/entitlements.plist"
+          plutil -p "$RUNNER_TEMP/asc/entitlements.plist"
+          # Unsigned archives sometimes omit a compiled Assets.car / CFBundleIconName.
+          # Compile the asset catalog into the .app and ensure CFBundleIconName is set
+          # before codesign so App Store Connect accepts the IPA (90713 / 90022).
+          ls -la "$APP" | head -n 80
+          PARTIAL_PLIST="$RUNNER_TEMP/asc/assetcatalog_generated_info.plist"
+          # Always (re)compile AppIcon into the archived .app. Unsigned archives from
+          # this XcodeGen project omit Assets.car; actool also emits the Info.plist
+          # icon keys ASC validates (CFBundleIconName / CFBundleIcons).
+          xcrun actool apps/ios/DriveMindR1a/Resources/Assets.xcassets \
+            --compile "$APP" \
+            --platform iphoneos \
+            --minimum-deployment-target 26.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$PARTIAL_PLIST" \
+            --compress-pngs \
+            --enable-on-demand-resources NO \
+            --notices --warnings
+          test -f "$APP/Assets.car"
+          test -f "$APP/AppIcon60x60@2x.png"
+          # Merge actool-generated icon keys into Info.plist (authoritative for ASC).
+          /usr/libexec/PlistBuddy -c "Merge $PARTIAL_PLIST" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIconName AppIcon' "$APP/Info.plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$APP/Info.plist"
+          plutil -p "$APP/Info.plist"
+          plutil -p "$PARTIAL_PLIST"
+          rm -rf "$APP/_CodeSignature"
+          cp "$ASC_PROFILE_PATH" "$APP/embedded.mobileprovision"
+          # Sign nested Mach-Os first (Frameworks / PlugIns), then the app bundle.
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -name '*.framework' -maxdepth 1 -print0 \
+              | while IFS= read -r -d '' fw; do
+                  codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+                    --timestamp=none "$fw"
+                done
+          fi
+          if [ -d "$APP/PlugIns" ]; then
+            find "$APP/PlugIns" -name '*.appex' -maxdepth 1 -print0 \
+              | while IFS= read -r -d '' appex; do
+                  codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+                    --entitlements "$RUNNER_TEMP/asc/entitlements.plist" \
+                    --generate-entitlement-der --timestamp=none "$appex"
+                done
+          fi
+          codesign --force --sign "$IDENTITY" --keychain "$ASC_KEYCHAIN" \
+            --entitlements "$RUNNER_TEMP/asc/entitlements.plist" \
+            --generate-entitlement-der --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$APP" | plutil -p -
+          EXPORT_DIR="$RUNNER_TEMP/DriveMindExport"
+          rm -rf "$EXPORT_DIR"
+          mkdir -p "$EXPORT_DIR/Payload"
+          cp -R "$APP" "$EXPORT_DIR/Payload/"
+          if [ -d "$RUNNER_TEMP/DriveMind.xcarchive/SwiftSupport" ]; then
+            cp -R "$RUNNER_TEMP/DriveMind.xcarchive/SwiftSupport" "$EXPORT_DIR/"
+          fi
+          (
+            cd "$EXPORT_DIR"
+            if [ -d SwiftSupport ]; then
+              zip -qr DriveMind.ipa Payload SwiftSupport
+            else
+              zip -qr DriveMind.ipa Payload
+            fi
+          )
+          IPA="$EXPORT_DIR/DriveMind.ipa"
+          test -f "$IPA"
+          # Confirm ASC-visible keys survived packaging.
+          unzip -p "$IPA" "Payload/DriveMind.app/Info.plist" > "$RUNNER_TEMP/asc/ipa-Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$RUNNER_TEMP/asc/ipa-Info.plist"
+          unzip -l "$IPA" | grep -E 'Assets\.car|AppIcon60x60@2x\.png|Info\.plist'
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          ls -la "$EXPORT_DIR"
 
-      - name: Remove API key material
+      - name: Upload IPA to App Store Connect
+        run: |
+          test -n "$IPA"
+          test -f "$IPA"
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Remove API key + ephemeral signing material
         if: always()
-        run: rm -rf "$RUNNER_TEMP/asc"
+        run: |
+          # Revoke the ephemeral DISTRIBUTION cert created for this run (best-effort).
+          if [ -n "${ASC_DIST_CERT_ID:-}" ] && [ -f "${ASC_KEY_FILE:-}" ]; then
+            python3 -m venv "$RUNNER_TEMP/asc-venv-cleanup" >/dev/null 2>&1 || true
+            if [ -x "$RUNNER_TEMP/asc-venv/bin/python" ]; then
+              PY="$RUNNER_TEMP/asc-venv/bin/python"
+            elif [ -x "$RUNNER_TEMP/asc-venv-cleanup/bin/python" ]; then
+              "$RUNNER_TEMP/asc-venv-cleanup/bin/pip" install -q 'PyJWT[crypto]' || true
+              PY="$RUNNER_TEMP/asc-venv-cleanup/bin/python"
+            else
+              PY=""
+            fi
+            if [ -n "$PY" ]; then
+              "$PY" - <<'PY' || true
+          import os, time, urllib.request
+          import jwt
+          key_id = os.environ["ASC_KEY_ID"]
+          issuer = os.environ["ASC_ISSUER_ID"]
+          cert_id = os.environ["ASC_DIST_CERT_ID"]
+          with open(os.environ["ASC_KEY_FILE"], "r", encoding="utf-8") as f:
+              api_key = f.read()
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": issuer, "iat": now, "exp": now + 10 * 60, "aud": "appstoreconnect-v1"},
+              api_key,
+              algorithm="ES256",
+              headers={"kid": key_id, "typ": "JWT"},
+          )
+          if isinstance(token, bytes):
+              token = token.decode("ascii")
+          req = urllib.request.Request(
+              f"https://api.appstoreconnect.apple.com/v1/certificates/{cert_id}",
+              method="DELETE",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print(f"Revoked ephemeral certificate ({resp.status})")
+          except Exception as e:
+              print(f"Certificate revoke skipped: {e}")
+          PY
+            fi
+          fi
+          if [ -n "${ASC_PROFILE_UUID:-}" ]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${ASC_PROFILE_UUID}.mobileprovision"
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${ASC_PROFILE_UUID}.mobileprovision"
+          fi
+          if [ -n "${ASC_KEYCHAIN:-}" ]; then
+            security delete-keychain "$ASC_KEYCHAIN" 2>/dev/null || true
+          fi
+          rm -rf "$RUNNER_TEMP/asc" "$RUNNER_TEMP/asc-venv" "$RUNNER_TEMP/asc-venv-cleanup"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          rmdir "$HOME/.appstoreconnect/private_keys" 2>/dev/null || true
+          rmdir "$HOME/.appstoreconnect" 2>/dev/null || true
