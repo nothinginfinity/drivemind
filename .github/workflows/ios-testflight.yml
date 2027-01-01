@@ -95,8 +95,10 @@ jobs:
           # cloud-managed distribution signing (Admin key). Non-Admin keys can
           # list apps but fail export with "No Account for Team".
           xcrun altool --list-apps --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
-          python3 -m pip install --user -q 'PyJWT[crypto]'
-          python3 - <<'PY'
+          # macos-26 Python is PEP 668 managed; use a throwaway venv for PyJWT.
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install -q 'PyJWT[crypto]'
+          "$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
           import os, sys, time, json, urllib.request
           import jwt
 
