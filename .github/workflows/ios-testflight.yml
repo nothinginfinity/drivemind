@@ -389,6 +389,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             PRODUCT_BUNDLE_IDENTIFIER=com.jarededwards.drivemind \
+            INFOPLIST_KEY_CFBundleIconName=AppIcon \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
             MARKETING_VERSION=0.1.0 \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             | tee "$RUNNER_TEMP/archive.log"
@@ -410,6 +412,15 @@ jobs:
           /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$PROFILE_PLIST" \
             > "$RUNNER_TEMP/asc/entitlements.plist"
           plutil -p "$RUNNER_TEMP/asc/entitlements.plist"
+          # GENERATE_INFOPLIST_FILE + ASSETCATALOG_COMPILER_APPICON_NAME does not
+          # always emit CFBundleIconName into the archived Info.plist; App Store
+          # Connect requires it (90713). Inject before codesign.
+          if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist" >/dev/null 2>&1; then
+            /usr/libexec/PlistBuddy -c 'Add :CFBundleIconName string AppIcon' "$APP/Info.plist"
+          fi
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist"
+          test -f "$APP/Assets.car"
+          ls -la "$APP" | head -n 50
           rm -rf "$APP/_CodeSignature"
           cp "$ASC_PROFILE_PATH" "$APP/embedded.mobileprovision"
           # Sign nested Mach-Os first (Frameworks / PlugIns), then the app bundle.
@@ -433,10 +444,6 @@ jobs:
             --generate-entitlement-der --timestamp=none "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -d --entitlements :- "$APP" | plutil -p -
-          # App Store Connect rejects uploads without CFBundleIconName + compiled AppIcon.
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$APP/Info.plist"
-          test -f "$APP/Assets.car"
-          ls -la "$APP" | head -n 50
           EXPORT_DIR="$RUNNER_TEMP/DriveMindExport"
           rm -rf "$EXPORT_DIR"
           mkdir -p "$EXPORT_DIR/Payload"
