@@ -17,8 +17,10 @@ enum DriveToolName: String, CaseIterable, Sendable {
 struct DriveToolDispatcher: Sendable {
     let services: DriveToolServices
 
-    static let openAIToolDefinitions: [[String: Any]] = DriveToolName.allCases.map { name in
-        definition(for: name)
+    static func openAIToolDefinitions() -> [[String: Any]] {
+        DriveToolName.allCases.map { name in
+            definition(for: name)
+        }
     }
 
     func invoke(name: String, argumentsJSON: String) async throws -> String {

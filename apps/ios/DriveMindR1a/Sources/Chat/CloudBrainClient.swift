@@ -147,7 +147,7 @@ struct CloudBrainClient: Sendable {
             "temperature": 0.2
         ]
         if includeTools {
-            payload["tools"] = DriveToolDispatcher.openAIToolDefinitions
+            payload["tools"] = DriveToolDispatcher.openAIToolDefinitions()
             payload["tool_choice"] = "auto"
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
