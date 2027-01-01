@@ -80,23 +80,17 @@ final class DriveIndexerTests: XCTestCase {
         try await selectOrSkip(io, root: env.root)
         let indexer = try DriveIndexer(directory: env.sandbox.appendingPathComponent("db"))
 
-        var progressSnapshots: [IndexProgress] = []
-        let lock = NSLock()
+        let progressBox = ProgressCaptureBox()
         try await indexer.reindex(
             driveID: "stream",
             driveName: "stream",
             rootLabel: "ROOT",
             io: io
         ) { progress in
-            lock.lock()
-            progressSnapshots.append(progress)
-            lock.unlock()
+            progressBox.append(progress)
         }
 
-        lock.lock()
-        let snapshots = progressSnapshots
-        lock.unlock()
-
+        let snapshots = progressBox.snapshots()
         XCTAssertFalse(snapshots.isEmpty)
         // Indexed count must climb before the final snapshot (streaming, not full pre-scan).
         let midIndexed = snapshots.dropLast().map(\.indexed).max() ?? 0
@@ -122,7 +116,7 @@ final class DriveIndexerTests: XCTestCase {
         let indexer = try DriveIndexer(directory: env.sandbox.appendingPathComponent("db"))
 
         let cancelAfter = 12
-        var sawIndexed = 0
+        let progressBox = ProgressCaptureBox()
         do {
             try await indexer.reindex(
                 driveID: "cancel",
@@ -130,7 +124,7 @@ final class DriveIndexerTests: XCTestCase {
                 rootLabel: "ROOT",
                 io: io
             ) { progress in
-                sawIndexed = max(sawIndexed, progress.indexed)
+                progressBox.append(progress)
                 if progress.indexed >= cancelAfter {
                     DriveIndexerCancelBox.shared.isCancelled = true
                 }
@@ -140,6 +134,7 @@ final class DriveIndexerTests: XCTestCase {
             // expected
         }
 
+        let sawIndexed = progressBox.maxIndexed()
         let kept = try await indexer.fileCount()
         XCTAssertGreaterThan(kept, 0, "Cancel must preserve rows already committed")
         XCTAssertLessThan(kept, 80, "Cancel should stop before finishing the full tree")
@@ -183,8 +178,11 @@ final class DriveIndexerTests: XCTestCase {
         XCTAssertEqual(count, 1)
         let hits = try await indexer.searchFilenames(query: "keep", limit: 10)
         XCTAssertEqual(hits.count, 1)
-        XCTAssertFalse(try await indexer.containsIndexedPath("node_modules/pkg.json"))
-        XCTAssertFalse(try await indexer.containsIndexedPath(".git/config.txt"))
+
+        let hasNode = try await indexer.containsIndexedPath("node_modules/pkg.json")
+        let hasGit = try await indexer.containsIndexedPath(".git/config.txt")
+        XCTAssertFalse(hasNode)
+        XCTAssertFalse(hasGit)
     }
 
     func testLargeFileTextExtractionIsCappedWhileMetadataPreserved() async throws {
@@ -237,17 +235,16 @@ final class DriveIndexerTests: XCTestCase {
         try await selectOrSkip(io, root: env.root)
         let indexer = try DriveIndexer(directory: env.sandbox.appendingPathComponent("db"))
 
-        // Inject a walk diagnostic by indexing a normal tree, then asserting the progress
-        // model carries lastError when one is set (and UI binds to it).
-        var last: IndexProgress?
+        let progressBox = ProgressCaptureBox()
         try await indexer.reindex(
             driveID: "err",
             driveName: "err",
             rootLabel: "ROOT",
             io: io
         ) { progress in
-            last = progress
+            progressBox.append(progress)
         }
+        let last = progressBox.snapshots().last
         XCTAssertNotNil(last)
         XCTAssertGreaterThanOrEqual(last?.indexed ?? 0, 1)
 
@@ -293,5 +290,27 @@ final class DriveIndexerTests: XCTestCase {
         } catch {
             throw XCTSkip("Security-scoped startAccess unavailable in this test host: \(error)")
         }
+    }
+}
+
+/// Thread-safe progress capture for `@Sendable` index callbacks under Swift 6.
+private final class ProgressCaptureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [IndexProgress] = []
+
+    func append(_ progress: IndexProgress) {
+        lock.lock()
+        values.append(progress)
+        lock.unlock()
+    }
+
+    func snapshots() -> [IndexProgress] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+
+    func maxIndexed() -> Int {
+        snapshots().map(\.indexed).max() ?? 0
     }
 }
