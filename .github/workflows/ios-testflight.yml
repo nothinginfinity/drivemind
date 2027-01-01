@@ -44,12 +44,31 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
+          # Strip accidental whitespace/newlines from secret pastes (never print values).
+          ASC_KEY_ID="$(printf '%s' "$ASC_KEY_ID" | tr -d '[:space:]')"
+          ASC_ISSUER_ID="$(printf '%s' "$ASC_ISSUER_ID" | tr -d '[:space:]')"
+          TEAM_ID="$(printf '%s' "$TEAM_ID" | tr -d '[:space:]')"
           test -n "$ASC_KEY_ID"
           test -n "$ASC_ISSUER_ID"
           test -n "$TEAM_ID"
+          case "$ASC_KEY_ID" in
+            *[!A-Z0-9]*|"") echo "::error::ASC_KEY_ID must be alphanumeric Key ID"; exit 1 ;;
+          esac
+          case "$ASC_ISSUER_ID" in
+            *[!0-9a-fA-F-]*|"") echo "::error::ASC_ISSUER_ID must be a UUID Issuer ID"; exit 1 ;;
+          esac
+          case "$TEAM_ID" in
+            *[!A-Z0-9]*|"") echo "::error::APPLE_TEAM_ID must be a 10-char Team ID"; exit 1 ;;
+          esac
+          # Persist scrubbed IDs for later steps without re-reading secrets with whitespace.
+          {
+            echo "ASC_KEY_ID=$ASC_KEY_ID"
+            echo "ASC_ISSUER_ID=$ASC_ISSUER_ID"
+            echo "APPLE_TEAM_ID=$TEAM_ID"
+          } >> "$GITHUB_ENV"
+
           umask 077
           # Xcode/altool discover keys under ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8.
-          # Also keep a RUNNER_TEMP copy for explicit -authenticationKeyPath + cleanup.
           mkdir -p "$HOME/.appstoreconnect/private_keys" "$RUNNER_TEMP/asc"
           KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           # Accept raw PEM, PEM with literal "\n" / CRLF, or base64-encoded PEM
@@ -69,11 +88,23 @@ jobs:
             echo "::error::ASC_KEY_P8 secret is missing the '-----END PRIVATE KEY-----' footer"
             exit 1
           fi
-          # Soft reachability check: a blocked Apple host often surfaces as "No Accounts…"
-          curl -fsS -o /dev/null -w 'asc_api_http=%{http_code}\n' \
+          # Reachability: unauthenticated /v1/apps returns 401 when the host is reachable.
+          HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' \
             --connect-timeout 10 --max-time 20 \
-            https://api.appstoreconnect.apple.com/v1/apps || \
-            echo "::warning::Could not reach api.appstoreconnect.apple.com (network may block ASC)"
+            https://api.appstoreconnect.apple.com/v1/apps || true)"
+          echo "asc_api_http=${HTTP_CODE:-curl_failed}"
+          case "$HTTP_CODE" in
+            401|403|200) ;;
+            *) echo "::warning::Unexpected response from api.appstoreconnect.apple.com (http=${HTTP_CODE:-none})" ;;
+          esac
+
+      - name: Verify ASC API key with altool
+        run: |
+          # Proves Key ID / Issuer / .p8 work for ASC before spending time on export.
+          # altool looks up AuthKey_<KEY_ID>.p8 under ~/.appstoreconnect/private_keys/.
+          xcrun altool --list-apps \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
 
       # Archive unsigned: xcodebuild archive with CODE_SIGN_STYLE=Automatic asks for an
       # iOS App Development profile / Xcode Accounts session. ASC API key cloud signing
@@ -93,19 +124,15 @@ jobs:
             MARKETING_VERSION=0.1.0 \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}"
 
-      - name: Export + upload to App Store Connect
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      - name: Export signed IPA (cloud signing)
         run: |
           KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           test -f "$KEY_FILE"
-          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
-            /usr/libexec/PlistBuddy -c "Set :teamID $TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
-          # Cloud-signs with the ASC API key (method=app-store-connect, signingStyle=automatic)
-          # and uploads to App Store Connect / TestFlight. No Apple ID in Xcode Accounts needed.
-          # Use an absolute path — relative auth key paths are ignored by some Xcode 26 builds.
+          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist || \
+            /usr/libexec/PlistBuddy -c "Set :teamID $APPLE_TEAM_ID" apps/ios/DriveMindR1a/ExportOptions.plist
+          # destination=export (not upload): Xcode 26 destination=upload fails on accountless
+          # runners with "No Accounts with App Store Connect Access" even with -authenticationKey*.
+          # Cloud-sign the IPA here; the next step uploads with altool.
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/DriveMind.xcarchive" \
             -exportOptionsPlist apps/ios/DriveMindR1a/ExportOptions.plist \
@@ -114,11 +141,23 @@ jobs:
             -authenticationKeyPath "$KEY_FILE" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          IPA="$(find "$RUNNER_TEMP/DriveMindExport" -name '*.ipa' | head -n1)"
+          test -n "$IPA"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          ls -la "$RUNNER_TEMP/DriveMindExport"
+
+      - name: Upload IPA to App Store Connect
+        run: |
+          test -n "$IPA"
+          test -f "$IPA"
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
 
       - name: Remove API key material
         if: always()
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
         run: |
           rm -rf "$RUNNER_TEMP/asc"
           rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
