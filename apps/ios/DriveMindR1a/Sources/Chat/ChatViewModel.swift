@@ -95,6 +95,14 @@ final class ChatViewModel: ObservableObject {
         self.store = store
         self.bundleStore = bundleStore
         self.connections = connections
+        let fileSummarizer = FileSummarizer(
+            client: AppleLocalModelClient(),
+            services: DriveToolServices(io: store.io, indexer: store.indexer, bundleQueue: bundleQueue)
+        )
+        bundleStore.summarizer = { path, originalBytes in
+            guard SystemLanguageModel.default.isAvailable else { return nil }
+            return try? await fileSummarizer.summary(path: path, originalBytes: originalBytes)
+        }
         refreshAvailability()
         Task { await refreshLiveDriveMap() }
     }
@@ -248,6 +256,7 @@ final class ChatViewModel: ObservableObject {
     func sendBundleToSlopTalk() async -> String {
         do {
             let token = try connections.slopTalkBearerToken()
+            await bundleStore.finishSummaries()
             let document = bundleStore.makeDocument()
             let response = try await slopTalkClient.sendBundle(
                 baseURLString: connections.slopTalkBaseURL,

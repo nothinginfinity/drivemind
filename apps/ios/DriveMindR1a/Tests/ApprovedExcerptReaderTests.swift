@@ -101,6 +101,27 @@ final class ApprovedExcerptReaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(excerpt.text.utf8.count, cap)
     }
 
+    func testCappedExcerptEndsAtBreakAndReportsFullSize() throws {
+        let section = "## Section\n\n" + String(repeating: "Some words here. ", count: 60) + "\n\n"
+        let text = String(repeating: section, count: 40)
+        let url = root.appendingPathComponent("notes.md")
+        try Data(text.utf8).write(to: url)
+        let excerpt = try ApprovedExcerptReader.read(fileURL: url, approvedRoot: root)
+        XCTAssertTrue(excerpt.isTruncated)
+        XCTAssertTrue(excerpt.text.hasSuffix("Some words here. "))
+        XCTAssertGreaterThan(excerpt.utf8Bytes, 14_000)
+        XCTAssertEqual(excerpt.utf8Bytes, excerpt.text.utf8.count)
+        XCTAssertEqual(excerpt.originalBytes, Int64(text.utf8.count))
+    }
+
+    func testCleanCutRules() {
+        XCTAssertEqual(ExcerptCutter.cleanCut("one two\n\nthree four\n\nfiv"), "one two\n\nthree four")
+        XCTAssertEqual(ExcerptCutter.cleanCut("one two three\n## Next\n\nfo"), "one two three")
+        XCTAssertEqual(ExcerptCutter.cleanCut("one two three\r\n\r\nfour"), "one two three")
+        XCTAssertEqual(ExcerptCutter.cleanCut("a\n\n1,2,3\n4,5,6\n7,"), "a\n\n1,2,3\n4,5,6")
+        XCTAssertEqual(ExcerptCutter.cleanCut("no breaks at all"), "no breaks at all")
+    }
+
     private func write(_ name: String, byteCount: Int, fill: UInt8) throws {
         let url = root.appendingPathComponent(name)
         try Data(repeating: fill, count: byteCount).write(to: url)

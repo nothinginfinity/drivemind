@@ -16,6 +16,8 @@ struct ApprovedExcerpt: Hashable, Sendable {
     let text: String
     let utf8Bytes: Int
     let isTruncated: Bool
+    /// Size of the whole file on the drive, so a reader knows how much is missing.
+    var originalBytes: Int64?
 }
 
 struct IndexHit: Identifiable, Hashable, Sendable {

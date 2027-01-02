@@ -118,7 +118,8 @@ struct BuildDistilledBundleIntent: AppIntent {
                     fileName: excerpt.fileName,
                     excerpt: excerpt.text,
                     utf8Bytes: excerpt.utf8Bytes,
-                    isTruncated: excerpt.isTruncated
+                    isTruncated: excerpt.isTruncated,
+                    originalBytes: excerpt.originalBytes
                 )
             )
         }

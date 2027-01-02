@@ -200,6 +200,57 @@ final class LocalChatTests: XCTestCase {
         XCTAssertEqual(answer.paths, ["a.md"])
     }
 
+    // MARK: - Distilled bundle
+
+    func testSummaryReadsWholeFileAndKeepsTwoSentences() async throws {
+        let body = (0..<1_500).map { "Line \($0) of the long meeting notes." }.joined(separator: "\n") + "\nFINAL DECISION"
+        let client = FakeModel(contextSize: 4_096, plan: nil, answer: "It is notes.\nIt has a plan. Extra words.")
+        let summarizer = FileSummarizer(client: client, services: try await makeServices(["long.md": body]))
+        let line = try await summarizer.summary(path: "long.md", originalBytes: Int64(body.utf8.count))
+        XCTAssertEqual(line, "It is notes. It has a plan.")
+        let calls = await client.calls
+        XCTAssertGreaterThan(calls.count, 2)
+        XCTAssertTrue(calls[calls.count - 2].prompt.contains("FINAL DECISION"))
+        XCTAssertTrue(calls.allSatisfy { TokenEstimator.estimate($0.prompt) < 3_400 })
+    }
+
+    func testSummarySaysWhenItReadOnlyPartOfTheFile() async throws {
+        let body = (0..<8_000).map { "Line \($0) of the long meeting notes." }.joined(separator: "\n")
+        let client = FakeModel(contextSize: 4_096, plan: nil)
+        let summarizer = FileSummarizer(client: client, services: try await makeServices(["long.md": body]))
+        let line = try await summarizer.summary(path: "long.md", originalBytes: 900_000)
+        XCTAssertTrue(line.contains("first 256 KB of 900000 bytes"), line)
+        XCTAssertTrue(line.contains("24 sections"), line)
+        let calls = await client.calls
+        XCTAssertEqual(calls.count, FileSummarizer.maximumParts + 1)
+    }
+
+    @MainActor
+    func testBundleWaitsForSummariesAndExportsThem() async throws {
+        let store = DistilledBundleStore()
+        store.summarizer = { path, _ in
+            try? await Task.sleep(for: .milliseconds(20))
+            return path == "b.md" ? nil : "About \(path)."
+        }
+        for name in ["a.md", "b.md", "c.md"] {
+            store.add(
+                ApprovedExcerpt(
+                    relativePath: name, fileName: name, text: "text", utf8Bytes: 4,
+                    isTruncated: true, originalBytes: 9_000
+                )
+            )
+        }
+        store.remove(id: store.items[2].id)
+        await store.finishSummaries()
+        XCTAssertTrue(store.summarizing.isEmpty)
+        XCTAssertEqual(store.items.map(\.summary), ["About a.md.", nil])
+        let document = store.makeDocument()
+        let json = String(decoding: try document.jsonData(), as: UTF8.self)
+        XCTAssertTrue(json.contains("\"originalBytes\" : 9000"), json)
+        XCTAssertTrue(json.contains("\"summary\" : \"About a.md.\""), json)
+        XCTAssertTrue(document.markdown().contains("Size: 4 of 9000 bytes (truncated)"))
+    }
+
     // MARK: - Helpers
 
     private func makeIndexer(_ files: [String: String]) async throws -> DriveIndexer {
@@ -242,9 +293,11 @@ private actor FakeModel: LocalModelClient {
     nonisolated let contextSize: Int
     private let searchPlan: SearchPlan?
     private var overflows: Int
+    private let answer: String
     private(set) var calls: [Call] = []
 
-    init(contextSize: Int, plan: SearchPlan?, overflows: Int = 0) {
+    init(contextSize: Int, plan: SearchPlan?, overflows: Int = 0, answer: String = "An answer.") {
+        self.answer = answer
         self.contextSize = contextSize
         searchPlan = plan
         self.overflows = overflows
@@ -273,7 +326,7 @@ private actor FakeModel: LocalModelClient {
             overflows -= 1
             throw ContextSizeExceeded()
         }
-        return "An answer."
+        return answer
     }
 
     func tokenCount(_ text: String, tools: [any Tool]) async -> Int? { nil }

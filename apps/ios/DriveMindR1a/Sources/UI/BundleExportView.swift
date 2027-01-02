@@ -8,7 +8,9 @@ struct BundleExportView: View {
     @ObservedObject var connections: ConnectionsSettings
     @ObservedObject var store: DriveStore
     @State private var exportURL: URL?
+    @State private var exportedItems: [DistilledBundleItem] = []
     @State private var isSending = false
+    @State private var isPreparing = false
     @State private var handoffStatus: String?
     @State private var showConnections = false
     @State private var copiedRoomURL: String?
@@ -46,9 +48,21 @@ struct BundleExportView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.relativePath)
                                 .font(.subheadline.weight(.semibold))
-                            Text("\(item.utf8Bytes) bytes\(item.isTruncated ? " • truncated" : "")")
+                            Text(item.sizeLabel)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            if let summary = item.summary {
+                                Text(summary)
+                                    .font(.caption)
+                            } else if bundleStore.summarizing.contains(item.id) {
+                                Text("Writing summary…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("No summary. The on-device model couldn't write one.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Text(item.excerpt)
                                 .font(.caption.monospaced())
                                 .lineLimit(4)
@@ -94,10 +108,10 @@ struct BundleExportView: View {
                             Label("Export / Share Distilled Bundle", systemImage: "square.and.arrow.up")
                         }
                     } else {
-                        Button("Prepare shareable JSON bundle") {
-                            prepareExport()
+                        Button(isPreparing ? "Finishing summaries…" : "Prepare shareable JSON bundle") {
+                            Task { await prepareExport() }
                         }
-                        .disabled(bundleStore.items.isEmpty)
+                        .disabled(bundleStore.items.isEmpty || isPreparing)
                     }
 
                     Button("Clear bundle", role: .destructive) {
@@ -116,8 +130,9 @@ struct BundleExportView: View {
                 }
             }
             .navigationTitle("Bundle")
-            .onChange(of: bundleStore.items) { _, _ in
-                exportURL = nil
+            .onChange(of: bundleStore.items) { _, items in
+                // The last summary can land just before the export it was waited for.
+                if items != exportedItems { exportURL = nil }
             }
             .sheet(isPresented: $showConnections) {
                 NavigationStack {
@@ -132,7 +147,10 @@ struct BundleExportView: View {
         }
     }
 
-    private func prepareExport() {
+    private func prepareExport() async {
+        isPreparing = true
+        defer { isPreparing = false }
+        await bundleStore.finishSummaries()
         do {
             let document = bundleStore.makeDocument()
             let data = try document.jsonData()
@@ -143,6 +161,7 @@ struct BundleExportView: View {
             let mdURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("drivemind-distilled-bundle.md")
             try Data(document.markdown().utf8).write(to: mdURL, options: .atomic)
+            exportedItems = document.items
             exportURL = url
         } catch {
             bundleStore.setStatus("Export failed: \(error.localizedDescription)")
@@ -154,6 +173,7 @@ struct BundleExportView: View {
         defer { isSending = false }
         do {
             let token = try connections.slopTalkBearerToken()
+            await bundleStore.finishSummaries()
             let document = bundleStore.makeDocument()
             let response = try await slopTalkClient.sendBundle(
                 baseURLString: connections.slopTalkBaseURL,

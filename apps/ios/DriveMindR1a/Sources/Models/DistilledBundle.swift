@@ -8,6 +8,17 @@ struct DistilledBundleItem: Identifiable, Hashable, Codable, Sendable {
     let excerpt: String
     let utf8Bytes: Int
     let isTruncated: Bool
+    /// Size of the whole file, when known.
+    var originalBytes: Int64?
+    /// One or two sentences on the whole file, not only the excerpt.
+    var summary: String?
+
+    /// For example "15873 of 48210 bytes (truncated)".
+    var sizeLabel: String {
+        guard isTruncated else { return "\(utf8Bytes) bytes" }
+        guard let originalBytes else { return "\(utf8Bytes) bytes (truncated)" }
+        return "\(utf8Bytes) of \(originalBytes) bytes (truncated)"
+    }
 }
 
 struct DistilledBundleDocument: Codable, Sendable {
@@ -47,7 +58,11 @@ struct DistilledBundleDocument: Codable, Sendable {
         for (index, item) in items.enumerated() {
             lines.append("## \(index + 1). \(item.relativePath)")
             lines.append("")
-            lines.append("Bytes: \(item.utf8Bytes)\(item.isTruncated ? " (truncated)" : "")")
+            if let summary = item.summary {
+                lines.append("Summary: \(summary)")
+                lines.append("")
+            }
+            lines.append("Size: \(item.sizeLabel)")
             lines.append("")
             lines.append("```")
             lines.append(item.excerpt)
@@ -65,6 +80,12 @@ struct DistilledBundleDocument: Codable, Sendable {
 final class DistilledBundleStore: ObservableObject {
     @Published private(set) var items: [DistilledBundleItem] = []
     @Published private(set) var statusText = "No distilled excerpts yet"
+    /// Items whose summary is still being written.
+    @Published private(set) var summarizing: Set<String> = []
+
+    /// Writes the summary line. Returns nil when no summary can be made.
+    var summarizer: (@Sendable (_ relativePath: String, _ originalBytes: Int64?) async -> String?)?
+    private var summaryQueue: Task<Void, Never>?
 
     var totalBytes: Int {
         items.reduce(0) { $0 + $1.utf8Bytes }
@@ -80,20 +101,45 @@ final class DistilledBundleStore: ObservableObject {
             statusText = "Bundle budget exceeded (\(DistilledBundleDocument.maximumTotalUTF8Bytes) UTF-8 bytes max)."
             return
         }
-        items.append(
-            DistilledBundleItem(
-                relativePath: excerpt.relativePath,
-                fileName: excerpt.fileName,
-                excerpt: excerpt.text,
-                utf8Bytes: excerpt.utf8Bytes,
-                isTruncated: excerpt.isTruncated
-            )
+        let item = DistilledBundleItem(
+            relativePath: excerpt.relativePath,
+            fileName: excerpt.fileName,
+            excerpt: excerpt.text,
+            utf8Bytes: excerpt.utf8Bytes,
+            isTruncated: excerpt.isTruncated,
+            originalBytes: excerpt.originalBytes
         )
+        items.append(item)
         statusText = "\(items.count) excerpt(s) • \(totalBytes) bytes"
+        queueSummary(for: item)
+    }
+
+    /// Waits for summaries in progress, so an export includes them.
+    func finishSummaries() async {
+        while !summarizing.isEmpty, let summaryQueue {
+            await summaryQueue.value
+        }
+    }
+
+    /// One file at a time: the phone runs a single on-device model.
+    private func queueSummary(for item: DistilledBundleItem) {
+        guard let summarizer else { return }
+        summarizing.insert(item.id)
+        let previous = summaryQueue
+        summaryQueue = Task {
+            await previous?.value
+            guard summarizing.contains(item.id) else { return }
+            let summary = await summarizer(item.relativePath, item.originalBytes)
+            summarizing.remove(item.id)
+            if let index = items.firstIndex(where: { $0.id == item.id }) {
+                items[index].summary = summary
+            }
+        }
     }
 
     func remove(id: String) {
         items.removeAll { $0.id == id }
+        summarizing.remove(id)
         statusText = items.isEmpty
             ? "No distilled excerpts yet"
             : "\(items.count) excerpt(s) • \(totalBytes) bytes"
@@ -101,6 +147,7 @@ final class DistilledBundleStore: ObservableObject {
 
     func clear() {
         items = []
+        summarizing = []
         statusText = "No distilled excerpts yet"
     }
 
