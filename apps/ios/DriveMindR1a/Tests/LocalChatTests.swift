@@ -153,7 +153,8 @@ final class LocalChatTests: XCTestCase {
         _ = try await engine.answer(question: "solar?", recap: ConversationRecap())
         let calls = await client.calls
         XCTAssertEqual(calls.count, 3)
-        XCTAssertGreaterThan(calls[0].prompt.count, calls[2].prompt.count)
+        XCTAssertGreaterThan(calls[0].prompt.count, calls[1].prompt.count)
+        XCTAssertGreaterThan(calls[1].prompt.count, calls[2].prompt.count)
         XCTAssertEqual(calls[2].toolCount, 0)
     }
 

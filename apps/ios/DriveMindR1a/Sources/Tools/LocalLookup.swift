@@ -52,7 +52,8 @@ struct LocalLookup: Sendable {
         var blocks: [String] = []
         var paths: [String] = []
         var left = maxTokens - TokenEstimator.estimate(names.text) - 2
-        let perFile = min(450, max(80, left / max(1, min(hits.count, 5))))
+        // Tied to the allowance even with few hits, so an overflow retry really sends less text.
+        let perFile = min(450, max(80, min(maxTokens / 4, left / max(1, min(hits.count, 5)))))
         for hit in hits {
             let header = "file: \(hit.relativePath)\n"
             let room = min(perFile, left) - TokenEstimator.estimate(header) - 1
