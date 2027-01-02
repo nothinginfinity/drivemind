@@ -502,7 +502,7 @@ actor DriveIndexer {
         var aliases: [String] = []
         var seen = Set<String>()
         while try db.step(statement) == SQLITE_ROW {
-            for index in 0..<2 {
+            for index: Int32 in 0..<2 {
                 let value = db.columnText(statement, index: index)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !value.isEmpty else { continue }
