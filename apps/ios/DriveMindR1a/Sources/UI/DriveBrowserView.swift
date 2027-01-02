@@ -63,23 +63,8 @@ struct DriveBrowserView: View {
                             Text("No top-level folders found.")
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(overview.folders) { folder in
-                                Toggle(isOn: Binding(
-                                    get: { folder.isIncluded },
-                                    set: { store.setTopLevelFolderIncluded(folder.name, included: $0) }
-                                )) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(folder.name)
-                                        Text(
-                                            folder.isIncluded
-                                                ? "\(folder.itemCount) items · included"
-                                                : "\(folder.itemCount) items · excluded / skipped"
-                                        )
-                                        .font(.caption2)
-                                        .foregroundStyle(folder.isIncluded ? .secondary : .orange)
-                                    }
-                                }
-                                .disabled(store.indexProgress.isRunning)
+                            ForEach(overview.folders, id: \.name) { folder in
+                                topLevelFolderToggle(folder)
                             }
                         }
                     } header: {
@@ -269,6 +254,30 @@ struct DriveBrowserView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func topLevelFolderToggle(_ folder: TopLevelFolderInfo) -> some View {
+        let folderName = folder.name
+        Toggle(isOn: Binding(
+            get: {
+                store.driveOverview?.folders.first(where: { $0.name == folderName })?.isIncluded
+                    ?? folder.isIncluded
+            },
+            set: { store.setTopLevelFolderIncluded(folderName, included: $0) }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(folder.name)
+                Text(
+                    folder.isIncluded
+                        ? "\(folder.itemCount) items · included"
+                        : "\(folder.itemCount) items · excluded / skipped"
+                )
+                .font(.caption2)
+                .foregroundStyle(folder.isIncluded ? .secondary : .orange)
+            }
+        }
+        .disabled(store.indexProgress.isRunning)
     }
 
     private var connectionTitle: String {

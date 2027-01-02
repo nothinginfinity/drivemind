@@ -50,12 +50,12 @@ struct DriveVolumeInfo: Sendable, Equatable {
     let availableCapacityBytes: Int64?
 }
 
-struct TopLevelFolderInfo: Identifiable, Sendable, Equatable {
+struct TopLevelFolderInfo: Identifiable, Hashable, Sendable, Equatable {
     var id: String { name }
     let name: String
     /// Immediate (non-recursive) child count.
     let itemCount: Int
-    var isIncluded: Bool
+    let isIncluded: Bool
 }
 
 struct DriveOverview: Sendable, Equatable {

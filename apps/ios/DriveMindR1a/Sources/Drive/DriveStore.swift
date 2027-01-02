@@ -180,7 +180,12 @@ final class DriveStore: ObservableObject {
         TopLevelFolderPreferences.setIncluded(included, folder: folder, bookmarkData: bookmark)
         if var overview = driveOverview {
             if let index = overview.folders.firstIndex(where: { $0.name == folder }) {
-                overview.folders[index].isIncluded = included
+                let previous = overview.folders[index]
+                overview.folders[index] = TopLevelFolderInfo(
+                    name: previous.name,
+                    itemCount: previous.itemCount,
+                    isIncluded: included
+                )
                 driveOverview = overview
             }
         }
