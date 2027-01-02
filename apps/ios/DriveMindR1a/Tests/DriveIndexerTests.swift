@@ -285,7 +285,7 @@ final class DriveIndexerTests: XCTestCase {
         )
         XCTAssertTrue(diagnostic.liveSummary.contains("Indexed 1 files"))
 
-        var live = IndexProgress(phase: .metadata, indexed: 3, scanned: 3, isRunning: true)
+        var live = IndexProgress(scanned: 3, indexed: 3, phase: .metadata, isRunning: true)
         live.currentPath = "notes/a.md"
         XCTAssertTrue(live.liveSummary.contains("Phase 1"))
         XCTAssertTrue(live.liveSummary.contains("3"))
