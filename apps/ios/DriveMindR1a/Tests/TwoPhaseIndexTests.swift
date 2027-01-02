@@ -211,11 +211,14 @@ final class TwoPhaseIndexTests: XCTestCase {
 
         let count = try await indexer.fileCount()
         XCTAssertEqual(count, 2)
-        XCTAssertTrue(try await indexer.containsIndexedPath("keep/note.md"))
-        XCTAssertTrue(try await indexer.containsIndexedPath("root.txt"))
-        XCTAssertFalse(
-            try await indexer.containsIndexedPath("manual_backup_non_icloud_2026-04-04/huge.json")
+        let hasKeep = try await indexer.containsIndexedPath("keep/note.md")
+        let hasRoot = try await indexer.containsIndexedPath("root.txt")
+        let hasDump = try await indexer.containsIndexedPath(
+            "manual_backup_non_icloud_2026-04-04/huge.json"
         )
+        XCTAssertTrue(hasKeep)
+        XCTAssertTrue(hasRoot)
+        XCTAssertFalse(hasDump)
     }
 
     func testTopLevelFolderPreferencesPersistPerBookmark() {
@@ -261,7 +264,8 @@ final class TwoPhaseIndexTests: XCTestCase {
             sizeBytes: 7,
             textExcerpt: nil
         )
-        XCTAssertEqual(try await indexer.pendingTextCount(driveID: "resume"), 2)
+        let pendingBefore = try await indexer.pendingTextCount(driveID: "resume")
+        XCTAssertEqual(pendingBefore, 2)
 
         try await indexer.reindex(
             driveID: "resume",
@@ -273,8 +277,10 @@ final class TwoPhaseIndexTests: XCTestCase {
             onProgress: { _ in }
         )
 
-        XCTAssertEqual(try await indexer.fileCount(for: "resume"), 2)
-        XCTAssertEqual(try await indexer.pendingTextCount(driveID: "resume"), 0)
+        let resumeCount = try await indexer.fileCount(for: "resume")
+        let pendingAfter = try await indexer.pendingTextCount(driveID: "resume")
+        XCTAssertEqual(resumeCount, 2)
+        XCTAssertEqual(pendingAfter, 0)
         let hits = try await indexer.searchText(query: "hello", limit: 5)
         XCTAssertTrue(hits.contains(where: { $0.fileName == "r.md" }))
     }
