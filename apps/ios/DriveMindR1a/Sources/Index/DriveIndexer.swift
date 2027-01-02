@@ -4,11 +4,12 @@ import SQLite3
 /// Incremental local SQLite FTS5 + metadata indexer stored in the app container.
 actor DriveIndexer {
     /// Legacy single-pass batch size (kept for older call sites / tests).
-    static var commitBatchSize = 40
+    /// Tests may lower these; production reads are single-threaded via the indexer actor.
+    nonisolated(unsafe) static var commitBatchSize = 40
     /// Phase 1 metadata commits — larger batches keep the USB walk fast.
-    static var metadataCommitBatchSize = 750
+    nonisolated(unsafe) static var metadataCommitBatchSize = 750
     /// Phase 2 full-text chunk size — yield between chunks so Chat stays responsive.
-    static var textChunkSize = 350
+    nonisolated(unsafe) static var textChunkSize = 350
 
     private let db: SQLiteDatabase
     private let dbURL: URL
