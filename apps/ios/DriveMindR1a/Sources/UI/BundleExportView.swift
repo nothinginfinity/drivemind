@@ -1,8 +1,18 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct BundleExportView: View {
     @ObservedObject var bundleStore: DistilledBundleStore
+    @ObservedObject var connections: ConnectionsSettings
     @State private var exportURL: URL?
+    @State private var isSending = false
+    @State private var handoffStatus: String?
+    @State private var showConnections = false
+    @State private var copiedRoomURL: String?
+
+    private let slopTalkClient = SlopTalkClient()
 
     var body: some View {
         NavigationStack {
@@ -14,6 +24,16 @@ struct BundleExportView: View {
                     Text(bundleStore.statusText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    if let handoffStatus {
+                        Text(handoffStatus)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let copiedRoomURL {
+                        Text("Room URL: \(copiedRoomURL)")
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
                 }
 
                 Section("Selected excerpts") {
@@ -42,6 +62,27 @@ struct BundleExportView: View {
                     }
                 }
 
+                Section("Send to Slop Chat") {
+                    Button {
+                        Task { await sendToSlopTalk() }
+                    } label: {
+                        if isSending {
+                            Label("Sending…", systemImage: "arrow.triangle.2.circlepath")
+                        } else {
+                            Label("Send to Slop Chat", systemImage: "paperplane.fill")
+                        }
+                    }
+                    .disabled(bundleStore.items.isEmpty || isSending)
+
+                    Button("Connections…") {
+                        showConnections = true
+                    }
+
+                    Text("POSTs only the distilled JSON bundle to Slop Talk v2 `/api/import/bundle` with your Keychain bearer token.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("Export / Share Distilled Bundle") {
                     if let url = exportURL {
                         ShareLink(
@@ -61,12 +102,14 @@ struct BundleExportView: View {
                     Button("Clear bundle", role: .destructive) {
                         bundleStore.clear()
                         exportURL = nil
+                        handoffStatus = nil
+                        copiedRoomURL = nil
                     }
                     .disabled(bundleStore.items.isEmpty)
                 }
 
                 Section("Cloud handoff targets") {
-                    Text("Shortcuts can POST the JSON bundle to Slop Talk v2 (`POST /api/import/bundle`) or pass Markdown into Perplexity, ChatGPT, or Grok actions. Only distilled content leaves the device.")
+                    Text("Shortcuts can still POST the JSON bundle to Slop Talk v2 or pass Markdown into Perplexity, ChatGPT, or Grok actions. Only distilled content leaves the device.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -74,6 +117,16 @@ struct BundleExportView: View {
             .navigationTitle("Bundle")
             .onChange(of: bundleStore.items) { _, _ in
                 exportURL = nil
+            }
+            .sheet(isPresented: $showConnections) {
+                NavigationStack {
+                    ConnectionsView(settings: connections)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") { showConnections = false }
+                            }
+                        }
+                }
             }
         }
     }
@@ -93,5 +146,50 @@ struct BundleExportView: View {
         } catch {
             bundleStore.setStatus("Export failed: \(error.localizedDescription)")
         }
+    }
+
+    private func sendToSlopTalk() async {
+        isSending = true
+        defer { isSending = false }
+        do {
+            let token = try connections.slopTalkBearerToken()
+            let document = bundleStore.makeDocument()
+            let response = try await slopTalkClient.sendBundle(
+                baseURLString: connections.slopTalkBaseURL,
+                bearerToken: token,
+                document: document
+            )
+            handoffStatus = response.message
+            if let roomURL = response.roomURL {
+                await openOrCopy(roomURL)
+            } else {
+                copiedRoomURL = nil
+            }
+        } catch {
+            handoffStatus = error.localizedDescription
+            if let slopError = error as? SlopTalkClientError, case .missingToken = slopError {
+                showConnections = true
+            }
+        }
+    }
+
+    @MainActor
+    private func openOrCopy(_ url: URL) async {
+        #if canImport(UIKit)
+        if UIApplication.shared.canOpenURL(url) {
+            let opened = await UIApplication.shared.open(url)
+            if opened {
+                handoffStatus = "Opened Slop Chat"
+                copiedRoomURL = url.absoluteString
+                return
+            }
+        }
+        UIPasteboard.general.string = url.absoluteString
+        copiedRoomURL = url.absoluteString
+        handoffStatus = "Copied Slop Chat room URL"
+        #else
+        copiedRoomURL = url.absoluteString
+        handoffStatus = url.absoluteString
+        #endif
     }
 }

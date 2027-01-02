@@ -1,13 +1,17 @@
-# DriveMind v0.1 — native iOS + App Intents prototype
+# DriveMind v0.2 — native iOS + App Intents
 
-Local-first iPhone app for chatting with a user-approved external drive folder using Apple's on-device `FoundationModels`, a hardened security-scoped drive layer, and a local SQLite FTS5 index. Distilled excerpts can be handed off via Share Sheet / Shortcuts — the drive itself is never uploaded.
+Local-first iPhone app for chatting with a user-approved external drive folder using Apple's on-device `FoundationModels` (~3B), optional BYOK Cloud Brain tool-calling, a hardened security-scoped drive layer, and a local SQLite FTS5 index. Distilled excerpts can be handed off via Share Sheet / Shortcuts / **Send to Slop Chat** — the drive itself is never uploaded.
 
 ## Highlights
 - **Hardened drive layer**: background-actor I/O, balanced security-scoped start/stop, bookmark retained when the SSD is unplugged, explicit **Reconnect**, Unicode/case-safe path confinement, symlink rejection (`O_NOFOLLOW` + metadata), bounded UTF-8 reads (16,384 bytes).
 - **Local FTS5 index**: recursive metadata + text indexer in the app container (`.txt` `.md` `.json` `.csv` `.log`, bounded PDFKit extraction for `.pdf`), with progress / cancel / re-index.
-- **On-device chat tools**: `list_folders`, `search_filenames`, `search_text`, `read_file_excerpt`.
+- **On-device chat tools**: `drive_stats`, `list_folders`, `search_filenames`, `search_text`, `largest_files`, `recent_files`, `folder_summary`, `read_file_excerpt`, `add_to_bundle`.
+- **Live drive map**: compact index summary injected into chat system instructions on session start / index refresh.
+- **Chat UX**: interactive keyboard dismiss, tap-outside dismiss, keyboard Done toolbar, prompt chips, clickable file chips, Local / Cloud Brain toggle.
+- **Slop Talk v2 handoff**: Settings / Connections stores base URL + Keychain bearer token; Bundle Drawer **Send to Slop Chat** POSTs distilled JSON to `/api/import/bundle`.
+- **Optional Cloud Brain (BYOK)**: OpenAI-compatible Chat Completions with the same local tools; only bounded tool outputs leave the device. API key in Keychain.
 - **App Intents**: `SearchDriveIntent`, `ReadFileExcerptIntent`, `BuildDistilledBundleIntent` + Shortcuts provider.
-- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.1.0` (1), App Icon, launch screen, export-compliance key.
+- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.2.0`, App Icon, launch screen, export-compliance key.
 
 ## Unsigned CI (macOS 26 / Xcode 26)
 ```sh
@@ -28,4 +32,4 @@ Workflows:
 See `docs/TESTFLIGHT_SETUP.md` for App Store Connect + GitHub secret setup.
 
 ## Privacy boundary
-Local only • no automatic upload • no MCP relay of drive contents. Only user-selected distilled bundles leave the device through Share Sheet or Shortcuts.
+Local only • no automatic upload • no MCP relay of drive contents. Only user-selected distilled bundles leave the device through Share Sheet, Shortcuts, or explicit Send to Slop Chat. Cloud Brain (when enabled) receives only bounded local tool outputs/excerpts.

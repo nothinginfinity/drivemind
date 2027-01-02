@@ -4,20 +4,42 @@ import SwiftUI
 struct DriveMindRootView: View {
     @EnvironmentObject private var store: DriveStore
     @EnvironmentObject private var bundleStore: DistilledBundleStore
+    @EnvironmentObject private var connections: ConnectionsSettings
     @State private var chatModel: ChatViewModel?
+    @State private var selectedTab = 0
 
     var body: some View {
         Group {
             if let chatModel {
-                TabView {
+                TabView(selection: $selectedTab) {
                     DriveBrowserView(store: store, bundleStore: bundleStore)
                         .tabItem { Label("Drive", systemImage: "externaldrive") }
+                        .tag(0)
 
-                    ChatView(viewModel: chatModel, store: store)
-                        .tabItem { Label("Chat", systemImage: "text.bubble") }
+                    ChatView(
+                        viewModel: chatModel,
+                        store: store,
+                        connections: connections,
+                        isActive: selectedTab == 1
+                    )
+                    .tabItem { Label("Chat", systemImage: "text.bubble") }
+                    .tag(1)
 
-                    BundleExportView(bundleStore: bundleStore)
-                        .tabItem { Label("Bundle", systemImage: "shippingbox") }
+                    BundleExportView(
+                        bundleStore: bundleStore,
+                        connections: connections
+                    )
+                    .tabItem { Label("Bundle", systemImage: "shippingbox") }
+                    .tag(2)
+
+                    NavigationStack {
+                        ConnectionsView(settings: connections)
+                    }
+                    .tabItem { Label("Settings", systemImage: "link") }
+                    .tag(3)
+                }
+                .onChange(of: selectedTab) { _, newValue in
+                    chatModel.handleTabChange(isChatVisible: newValue == 1)
                 }
             } else {
                 ProgressView("Starting DriveMind…")
@@ -25,7 +47,11 @@ struct DriveMindRootView: View {
         }
         .onAppear {
             if chatModel == nil {
-                chatModel = ChatViewModel(store: store, bundleStore: bundleStore)
+                chatModel = ChatViewModel(
+                    store: store,
+                    bundleStore: bundleStore,
+                    connections: connections
+                )
             }
         }
     }
