@@ -95,7 +95,7 @@ actor DriveIndexer {
         DriveIndexerCancelBox.shared.isPaused = false
         try upsertDrive(id: driveID, name: driveName, rootLabel: rootLabel)
 
-        var progress = IndexProgress(isRunning: true, phase: .metadata, message: "Phase 1: Metadata…")
+        var progress = IndexProgress(phase: .metadata, isRunning: true, message: "Phase 1: Metadata…")
         onProgress(progress)
 
         do {
