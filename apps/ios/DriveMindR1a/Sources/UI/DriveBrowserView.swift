@@ -43,12 +43,15 @@ struct DriveBrowserView: View {
                         .foregroundStyle(.secondary)
                     LabeledContent("Indexed files", value: "\(store.indexedFileCount)")
                     if store.indexProgress.isRunning {
-                        ProgressView(value: progressFraction) {
+                        // Indeterminate: streaming index has no pre-scanned total.
+                        ProgressView {
                             Text(store.indexProgress.message)
                                 .font(.footnote)
-                        } currentValueLabel: {
-                            Text(store.indexProgress.currentPath ?? "")
+                        }
+                        if let current = store.indexProgress.currentPath, !current.isEmpty {
+                            Text(current)
                                 .font(.caption2)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         Button("Cancel indexing", role: .destructive) {
@@ -62,6 +65,12 @@ struct DriveBrowserView: View {
                         Text(store.indexProgress.message)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    if let diagnostic = store.indexProgress.lastError, !diagnostic.isEmpty {
+                        Text(diagnostic)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
                     }
                 }
 
@@ -211,9 +220,4 @@ struct DriveBrowserView: View {
         }
     }
 
-    private var progressFraction: Double {
-        let total = Double(max(store.indexProgress.scanned, 1))
-        let done = Double(store.indexProgress.indexed + store.indexProgress.skipped + store.indexProgress.errors)
-        return min(1.0, done / total)
-    }
 }

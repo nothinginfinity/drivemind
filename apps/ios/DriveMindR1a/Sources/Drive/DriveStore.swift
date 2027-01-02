@@ -193,16 +193,26 @@ final class DriveStore: ObservableObject {
                     io: io
                 ) { [weak self] progress in
                     Task { @MainActor in
-                        self?.indexProgress = progress
+                        guard let self else { return }
+                        self.indexProgress = progress
+                        // Live count climbs with each batch commit (cancel keeps partial rows).
+                        self.indexedFileCount = progress.indexed
                     }
                 }
                 indexedFileCount = (try? await indexer.fileCount()) ?? 0
                 statusText = indexProgress.message
             } catch LocalReadError.cancelled {
-                statusText = "Indexing cancelled"
+                indexedFileCount = (try? await indexer.fileCount()) ?? indexedFileCount
+                statusText = indexProgress.message.isEmpty
+                    ? "Indexing cancelled — kept \(indexedFileCount) files"
+                    : indexProgress.message
             } catch {
+                indexedFileCount = (try? await indexer.fileCount()) ?? indexedFileCount
                 statusText = "Indexing failed: \(error.localizedDescription)"
                 indexProgress.isRunning = false
+                if indexProgress.lastError == nil {
+                    indexProgress.lastError = error.localizedDescription
+                }
             }
         }
     }

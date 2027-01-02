@@ -47,6 +47,13 @@ struct IndexProgress: Sendable, Equatable {
     var isRunning: Bool = false
     var isCancelled: Bool = false
     var message: String = "Idle"
+    /// Visible diagnostic when a scan/read error occurs — indexing must never fail silently.
+    var lastError: String?
+
+    var liveSummary: String {
+        let current = currentPath.map { " · Current: \($0)" } ?? ""
+        return "Scanned \(scanned) · Indexed \(indexed) · Skipped \(skipped)\(current)"
+    }
 }
 
 enum LocalReadError: LocalizedError, Sendable {
