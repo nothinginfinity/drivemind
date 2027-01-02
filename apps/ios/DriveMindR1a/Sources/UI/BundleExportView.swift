@@ -6,6 +6,7 @@ import UIKit
 struct BundleExportView: View {
     @ObservedObject var bundleStore: DistilledBundleStore
     @ObservedObject var connections: ConnectionsSettings
+    @ObservedObject var store: DriveStore
     @State private var exportURL: URL?
     @State private var isSending = false
     @State private var handoffStatus: String?
@@ -120,7 +121,7 @@ struct BundleExportView: View {
             }
             .sheet(isPresented: $showConnections) {
                 NavigationStack {
-                    ConnectionsView(settings: connections)
+                    ConnectionsView(settings: connections, store: store)
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("Done") { showConnections = false }

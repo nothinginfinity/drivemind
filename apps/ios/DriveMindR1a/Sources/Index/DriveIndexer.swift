@@ -3,8 +3,13 @@ import SQLite3
 
 /// Incremental local SQLite FTS5 + metadata indexer stored in the app container.
 actor DriveIndexer {
-    /// Commit to SQLite every N files so Cancel preserves partial progress and UI climbs.
-    static let commitBatchSize = 40
+    /// Legacy single-pass batch size (kept for older call sites / tests).
+    /// Tests may lower these; production reads are single-threaded via the indexer actor.
+    nonisolated(unsafe) static var commitBatchSize = 40
+    /// Phase 1 metadata commits — larger batches keep the USB walk fast.
+    nonisolated(unsafe) static var metadataCommitBatchSize = 750
+    /// Phase 2 full-text chunk size — yield between chunks so Chat stays responsive.
+    nonisolated(unsafe) static var textChunkSize = 350
 
     private let db: SQLiteDatabase
     private let dbURL: URL
@@ -23,10 +28,20 @@ actor DriveIndexer {
 
     func requestCancel() {
         DriveIndexerCancelBox.shared.isCancelled = true
+        DriveIndexerCancelBox.shared.isPaused = false
+    }
+
+    func requestPause() {
+        DriveIndexerCancelBox.shared.isPaused = true
+    }
+
+    func requestResume() {
+        DriveIndexerCancelBox.shared.isPaused = false
     }
 
     func resetCancel() {
         DriveIndexerCancelBox.shared.isCancelled = false
+        DriveIndexerCancelBox.shared.isPaused = false
     }
 
     func clearAll() throws {
@@ -62,148 +77,110 @@ actor DriveIndexer {
         _ = try db.step(statement)
     }
 
-    /// Streaming re-index: discovers files in small batches, writes SQLite incrementally,
-    /// and emits live progress roughly every 200ms. Never waits on a full pre-scan.
+    /// Two-phase re-index:
+    /// Phase 1 — metadata-only walk (large SQLite commits; Chat tools usable immediately).
+    /// Phase 2 — prioritized, resumable, chunked full-text extraction with yields.
     func reindex(
         driveID: String,
         driveName: String,
         rootLabel: String,
         io: DriveIOActor,
+        excludedTopLevelFolders: Set<String> = [],
+        metadataOnlyForJSON: Bool = IndexSettings.metadataOnlyForJSON,
+        jsonTextSizeCapBytes: Int = IndexSettings.jsonTextSizeCapBytes,
+        resumeTextOnly: Bool = false,
         onProgress: @Sendable (IndexProgress) -> Void
     ) async throws {
         DriveIndexerCancelBox.shared.isCancelled = false
+        DriveIndexerCancelBox.shared.isPaused = false
         try upsertDrive(id: driveID, name: driveName, rootLabel: rootLabel)
-        try clearFiles(for: driveID)
 
-        var progress = IndexProgress(isRunning: true, message: "Scanning…")
+        var progress = IndexProgress(phase: .metadata, isRunning: true, message: "Phase 1: Metadata…")
         onProgress(progress)
 
-        try await io.beginIndexWalk()
-
-        var pendingInTransaction = 0
-        var lastProgressEmit = ContinuousClock.now
-        var transactionOpen = false
-
-        func emitProgress(force: Bool = false) {
-            let elapsed = ContinuousClock.now - lastProgressEmit
-            if !force && elapsed < .milliseconds(200) {
-                return
-            }
-            lastProgressEmit = ContinuousClock.now
-            progress.message = progress.liveSummary
-            onProgress(progress)
-        }
-
-        func ensureTransaction() throws {
-            if !transactionOpen {
-                try db.exec("BEGIN IMMEDIATE;")
-                transactionOpen = true
-            }
-        }
-
-        func commitTransaction() throws {
-            if transactionOpen {
-                try db.exec("COMMIT;")
-                transactionOpen = false
-                pendingInTransaction = 0
-            }
-        }
-
         do {
-            while true {
-                if DriveIndexerCancelBox.shared.isCancelled {
-                    try commitTransaction()
-                    progress.isRunning = false
-                    progress.isCancelled = true
-                    progress.message = "Indexing cancelled — kept \(progress.indexed) files"
-                    onProgress(progress)
-                    await io.endIndexWalk()
-                    throw LocalReadError.cancelled
-                }
-
-                let batch = try await io.pullIndexBatch(
-                    limit: Self.commitBatchSize,
-                    isCancelled: { DriveIndexerCancelBox.shared.isCancelled }
+            if !resumeTextOnly {
+                try clearFiles(for: driveID)
+                try await runMetadataPhase(
+                    driveID: driveID,
+                    io: io,
+                    excludedTopLevelFolders: excludedTopLevelFolders,
+                    progress: &progress,
+                    onProgress: onProgress
                 )
-
-                if let walkError = batch.lastError {
-                    progress.lastError = walkError
-                }
-
-                for file in batch.files {
-                    if DriveIndexerCancelBox.shared.isCancelled {
-                        try commitTransaction()
-                        progress.isRunning = false
-                        progress.isCancelled = true
-                        progress.message = "Indexing cancelled — kept \(progress.indexed) files"
-                        onProgress(progress)
-                        await io.endIndexWalk()
-                        throw LocalReadError.cancelled
-                    }
-
-                    progress.currentPath = file.entry.relativePath
-                    try ensureTransaction()
-                    do {
-                        let status = try insertWalkFile(driveID: driveID, file: file)
-                        if status.hasPrefix("skipped") {
-                            progress.skipped += 1
-                        } else if status == "error" {
-                            progress.errors += 1
-                        } else {
-                            progress.indexed += 1
-                        }
-                        if let readError = file.readError {
-                            progress.lastError = readError
-                            // Metadata was still written; surface diagnostic without failing the row.
-                        }
-                    } catch {
-                        progress.errors += 1
-                        progress.lastError = "\(file.entry.relativePath): \(error.localizedDescription)"
-                    }
-                    pendingInTransaction += 1
-                    progress.scanned = progress.indexed + progress.skipped + progress.errors
-                    // Force the first update so the Local Index card leaves "Indexed files: 0" immediately.
-                    emitProgress(force: progress.scanned == 1)
-
-                    if pendingInTransaction >= Self.commitBatchSize {
-                        try commitTransaction()
-                        // Emit after each commit so Indexed files climbs immediately.
-                        emitProgress(force: true)
-                    }
-                }
-
-                if batch.done {
-                    break
-                }
+            } else {
+                progress.indexed = try fileCount(for: driveID)
+                progress.scanned = progress.indexed
+                progress.chatReady = progress.indexed > 0
+                progress.phase = .text
+                progress.message = progress.liveSummary
+                onProgress(progress)
             }
 
-            try commitTransaction()
+            try await runTextPhase(
+                driveID: driveID,
+                io: io,
+                metadataOnlyForJSON: metadataOnlyForJSON,
+                jsonTextSizeCapBytes: jsonTextSizeCapBytes,
+                progress: &progress,
+                onProgress: onProgress
+            )
+
             try markIndexed(driveID: driveID)
             progress.isRunning = false
+            progress.isPaused = false
+            progress.phase = .idle
             progress.currentPath = nil
-            progress.message = "Indexed \(progress.indexed) files"
+            progress.message = "Indexed \(progress.indexed) files · text \(progress.textIndexed)/\(progress.textTotal)"
             if let lastError = progress.lastError {
                 progress.message += " · last issue: \(lastError)"
             }
             onProgress(progress)
-            await io.endIndexWalk()
         } catch LocalReadError.cancelled {
-            if transactionOpen {
-                try? commitTransaction()
-            }
+            progress.isRunning = false
+            progress.isCancelled = true
+            progress.isPaused = false
+            progress.message = "Indexing cancelled — kept \(progress.indexed) files"
+            onProgress(progress)
             await io.endIndexWalk()
             throw LocalReadError.cancelled
         } catch {
-            if transactionOpen {
-                try? db.exec("ROLLBACK;")
-                transactionOpen = false
-            }
             progress.isRunning = false
+            progress.isPaused = false
             progress.lastError = error.localizedDescription
             progress.message = "Indexing failed: \(error.localizedDescription)"
             onProgress(progress)
             await io.endIndexWalk()
             throw error
+        }
+    }
+
+    func pendingTextCount(driveID: String) throws -> Int {
+        let statement = try db.prepare(
+            "SELECT COUNT(*) FROM files WHERE drive_id=? AND text_status='pending';"
+        )
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: driveID)
+        _ = try db.step(statement)
+        return Int(db.columnInt64(statement, index: 0))
+    }
+
+    func fileCount(for driveID: String) throws -> Int {
+        let statement = try db.prepare("SELECT COUNT(*) FROM files WHERE drive_id=?;")
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: driveID)
+        _ = try db.step(statement)
+        return Int(db.columnInt64(statement, index: 0))
+    }
+
+    /// Priority rank used by Phase 2 ordering — lower is earlier.
+    /// `.md`/`.txt`/`.pdf` → 0, `.csv`/`.log` → 1, `.json` → 2, else → 3.
+    static func textPriority(forExtension ext: String) -> Int {
+        switch ext.lowercased() {
+        case "md", "txt", "pdf": return 0
+        case "csv", "log": return 1
+        case "json": return 2
+        default: return 3
         }
     }
 
@@ -539,19 +516,21 @@ actor DriveIndexer {
         let name = (path as NSString).lastPathComponent
         let ext = (name as NSString).pathExtension.lowercased()
         let status = textExcerpt == nil ? "indexed_metadata" : "indexed_text"
+        let textStatus = textExcerpt == nil ? "pending" : "done"
         let modified = modifiedAt.map { ISO8601DateFormatter().string(from: $0) }
 
         let insertSQL = """
         INSERT INTO files(
           drive_id, relative_path, file_name, extension, size_bytes,
-          modified_at, indexed_status, text_excerpt, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?)
+          modified_at, indexed_status, text_status, text_excerpt, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(drive_id, relative_path) DO UPDATE SET
           file_name=excluded.file_name,
           extension=excluded.extension,
           size_bytes=excluded.size_bytes,
           modified_at=excluded.modified_at,
           indexed_status=excluded.indexed_status,
+          text_status=excluded.text_status,
           text_excerpt=excluded.text_excerpt,
           updated_at=excluded.updated_at;
         """
@@ -568,12 +547,13 @@ actor DriveIndexer {
             try db.bindNull(statement, index: 6)
         }
         try db.bindText(statement, index: 7, value: status)
+        try db.bindText(statement, index: 8, value: textStatus)
         if let textExcerpt {
-            try db.bindText(statement, index: 8, value: textExcerpt)
+            try db.bindText(statement, index: 9, value: textExcerpt)
         } else {
-            try db.bindNull(statement, index: 8)
+            try db.bindNull(statement, index: 9)
         }
-        try db.bindText(statement, index: 9, value: ISO8601DateFormatter().string(from: Date()))
+        try db.bindText(statement, index: 10, value: ISO8601DateFormatter().string(from: Date()))
         _ = try db.step(statement)
 
         if let textExcerpt, status == "indexed_text" {
@@ -594,6 +574,386 @@ actor DriveIndexer {
             try db.bindInt64(fts, index: 1, value: rowID)
             try db.bindText(fts, index: 2, value: path)
             try db.bindText(fts, index: 3, value: name)
+            try db.bindText(fts, index: 4, value: textExcerpt)
+            _ = try db.step(fts)
+        }
+    }
+
+    // MARK: - Two-phase helpers
+
+    private func runMetadataPhase(
+        driveID: String,
+        io: DriveIOActor,
+        excludedTopLevelFolders: Set<String>,
+        progress: inout IndexProgress,
+        onProgress: @Sendable (IndexProgress) -> Void
+    ) async throws {
+        progress.phase = .metadata
+        progress.message = "Phase 1: Metadata…"
+        onProgress(progress)
+
+        try await io.beginIndexWalk(
+            metadataOnly: true,
+            excludedTopLevelFolders: excludedTopLevelFolders
+        )
+
+        var pendingInTransaction = 0
+        var lastProgressEmit = ContinuousClock.now
+        var transactionOpen = false
+        let batchSize = max(1, Self.metadataCommitBatchSize)
+
+        func emitProgress(force: Bool = false) {
+            let elapsed = ContinuousClock.now - lastProgressEmit
+            if !force && elapsed < .milliseconds(200) {
+                return
+            }
+            lastProgressEmit = ContinuousClock.now
+            progress.message = progress.liveSummary
+            onProgress(progress)
+        }
+
+        func ensureTransaction() throws {
+            if !transactionOpen {
+                try db.exec("BEGIN IMMEDIATE;")
+                transactionOpen = true
+            }
+        }
+
+        func commitTransaction() throws {
+            if transactionOpen {
+                try db.exec("COMMIT;")
+                transactionOpen = false
+                pendingInTransaction = 0
+                if progress.indexed > 0 {
+                    progress.chatReady = true
+                }
+            }
+        }
+
+        do {
+            while true {
+                try await waitIfPaused(progress: &progress, onProgress: onProgress)
+                if DriveIndexerCancelBox.shared.isCancelled {
+                    try commitTransaction()
+                    await io.endIndexWalk()
+                    throw LocalReadError.cancelled
+                }
+
+                let batch = try await io.pullIndexBatch(
+                    limit: batchSize,
+                    isCancelled: { DriveIndexerCancelBox.shared.isCancelled }
+                )
+
+                if let walkError = batch.lastError {
+                    progress.lastError = walkError
+                }
+
+                for file in batch.files {
+                    try await waitIfPaused(progress: &progress, onProgress: onProgress)
+                    if DriveIndexerCancelBox.shared.isCancelled {
+                        try commitTransaction()
+                        await io.endIndexWalk()
+                        throw LocalReadError.cancelled
+                    }
+
+                    progress.currentPath = file.entry.relativePath
+                    try ensureTransaction()
+                    do {
+                        let status = try insertWalkFile(driveID: driveID, file: file)
+                        if status.hasPrefix("skipped") {
+                            progress.skipped += 1
+                        } else if status == "error" {
+                            progress.errors += 1
+                        } else {
+                            progress.indexed += 1
+                        }
+                        if let readError = file.readError {
+                            progress.lastError = readError
+                        }
+                    } catch {
+                        progress.errors += 1
+                        progress.lastError = "\(file.entry.relativePath): \(error.localizedDescription)"
+                    }
+                    pendingInTransaction += 1
+                    progress.scanned = progress.indexed + progress.skipped + progress.errors
+                    emitProgress(force: progress.scanned == 1)
+
+                    if pendingInTransaction >= batchSize {
+                        try commitTransaction()
+                        emitProgress(force: true)
+                        await Task.yield()
+                    }
+                }
+
+                if batch.done {
+                    break
+                }
+            }
+
+            try commitTransaction()
+            emitProgress(force: true)
+            await io.endIndexWalk()
+        } catch LocalReadError.cancelled {
+            if transactionOpen {
+                try? commitTransaction()
+            }
+            await io.endIndexWalk()
+            throw LocalReadError.cancelled
+        } catch {
+            if transactionOpen {
+                try? db.exec("ROLLBACK;")
+                transactionOpen = false
+            }
+            await io.endIndexWalk()
+            throw error
+        }
+    }
+
+    private func runTextPhase(
+        driveID: String,
+        io: DriveIOActor,
+        metadataOnlyForJSON: Bool,
+        jsonTextSizeCapBytes: Int,
+        progress: inout IndexProgress,
+        onProgress: @Sendable (IndexProgress) -> Void
+    ) async throws {
+        progress.phase = .text
+        progress.chatReady = true
+        progress.currentPath = nil
+
+        if metadataOnlyForJSON {
+            try markJSONMetadataOnly(driveID: driveID)
+        }
+
+        let totalPending = try pendingTextCount(driveID: driveID)
+        progress.textTotal = totalPending
+        progress.textIndexed = 0
+        progress.message = progress.liveSummary
+        onProgress(progress)
+
+        if totalPending == 0 {
+            return
+        }
+
+        let chunkSize = max(1, Self.textChunkSize)
+        var transactionOpen = false
+
+        func ensureTransaction() throws {
+            if !transactionOpen {
+                try db.exec("BEGIN IMMEDIATE;")
+                transactionOpen = true
+            }
+        }
+
+        func commitTransaction() throws {
+            if transactionOpen {
+                try db.exec("COMMIT;")
+                transactionOpen = false
+            }
+        }
+
+        do {
+            while true {
+                try await waitIfPaused(progress: &progress, onProgress: onProgress)
+                if DriveIndexerCancelBox.shared.isCancelled {
+                    try commitTransaction()
+                    throw LocalReadError.cancelled
+                }
+
+                let pending = try fetchPendingTextFiles(driveID: driveID, limit: chunkSize)
+                if pending.isEmpty {
+                    break
+                }
+
+                for row in pending {
+                    try await waitIfPaused(progress: &progress, onProgress: onProgress)
+                    if DriveIndexerCancelBox.shared.isCancelled {
+                        try commitTransaction()
+                        throw LocalReadError.cancelled
+                    }
+
+                    progress.currentPath = row.relativePath
+                    progress.message = progress.liveSummary
+                    onProgress(progress)
+
+                    // Optional JSON size cap when full-text JSON indexing is enabled.
+                    if row.fileExtension == "json",
+                       !metadataOnlyForJSON,
+                       jsonTextSizeCapBytes > 0,
+                       row.sizeBytes > Int64(jsonTextSizeCapBytes) {
+                        try ensureTransaction()
+                        try updateTextStatus(
+                            rowID: row.rowID,
+                            indexedStatus: "indexed_metadata",
+                            textStatus: "skipped_json_size",
+                            textExcerpt: nil
+                        )
+                        progress.textIndexed += 1
+                        continue
+                    }
+
+                    do {
+                        let file = try await io.readTextForIndex(relativePath: row.relativePath)
+                        try ensureTransaction()
+                        try updateTextStatus(
+                            rowID: row.rowID,
+                            indexedStatus: file.indexedStatus,
+                            textStatus: file.textStatus,
+                            textExcerpt: file.textExcerpt,
+                            relativePath: row.relativePath,
+                            fileName: row.fileName
+                        )
+                        if let readError = file.readError {
+                            progress.lastError = readError
+                        }
+                    } catch {
+                        try ensureTransaction()
+                        try updateTextStatus(
+                            rowID: row.rowID,
+                            indexedStatus: "indexed_metadata",
+                            textStatus: "error",
+                            textExcerpt: nil
+                        )
+                        progress.errors += 1
+                        progress.lastError = "\(row.relativePath): \(error.localizedDescription)"
+                    }
+                    progress.textIndexed += 1
+                }
+
+                try commitTransaction()
+                progress.message = progress.liveSummary
+                onProgress(progress)
+                await Task.yield()
+            }
+        } catch LocalReadError.cancelled {
+            if transactionOpen {
+                try? commitTransaction()
+            }
+            throw LocalReadError.cancelled
+        } catch {
+            if transactionOpen {
+                try? db.exec("ROLLBACK;")
+                transactionOpen = false
+            }
+            throw error
+        }
+    }
+
+    private func waitIfPaused(
+        progress: inout IndexProgress,
+        onProgress: @Sendable (IndexProgress) -> Void
+    ) async throws {
+        if DriveIndexerCancelBox.shared.isPaused && !DriveIndexerCancelBox.shared.isCancelled {
+            progress.isPaused = true
+            progress.message = "Paused — \(progress.liveSummary)"
+            onProgress(progress)
+            while DriveIndexerCancelBox.shared.isPaused && !DriveIndexerCancelBox.shared.isCancelled {
+                try await Task.sleep(nanoseconds: 120_000_000)
+            }
+            progress.isPaused = false
+            progress.message = progress.liveSummary
+            onProgress(progress)
+        }
+        if DriveIndexerCancelBox.shared.isCancelled {
+            throw LocalReadError.cancelled
+        }
+    }
+
+    private struct PendingTextRow: Sendable {
+        let rowID: Int64
+        let relativePath: String
+        let fileName: String
+        let fileExtension: String
+        let sizeBytes: Int64
+    }
+
+    private func fetchPendingTextFiles(driveID: String, limit: Int) throws -> [PendingTextRow] {
+        let sql = """
+        SELECT rowid, relative_path, file_name, COALESCE(extension, ''), COALESCE(size_bytes, 0)
+        FROM files
+        WHERE drive_id=? AND text_status='pending'
+        ORDER BY
+          CASE lower(COALESCE(extension, ''))
+            WHEN 'md' THEN 0
+            WHEN 'txt' THEN 0
+            WHEN 'pdf' THEN 0
+            WHEN 'csv' THEN 1
+            WHEN 'log' THEN 1
+            WHEN 'json' THEN 2
+            ELSE 3
+          END,
+          relative_path COLLATE NOCASE
+        LIMIT ?;
+        """
+        let statement = try db.prepare(sql)
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: driveID)
+        try db.bindInt64(statement, index: 2, value: Int64(max(1, limit)))
+        var rows: [PendingTextRow] = []
+        while try db.step(statement) == SQLITE_ROW {
+            rows.append(
+                PendingTextRow(
+                    rowID: db.columnInt64(statement, index: 0),
+                    relativePath: db.columnText(statement, index: 1),
+                    fileName: db.columnText(statement, index: 2),
+                    fileExtension: db.columnText(statement, index: 3),
+                    sizeBytes: db.columnInt64(statement, index: 4)
+                )
+            )
+        }
+        return rows
+    }
+
+    private func markJSONMetadataOnly(driveID: String) throws {
+        let sql = """
+        UPDATE files
+        SET text_status='skipped_json_metadata_only',
+            indexed_status='indexed_metadata',
+            updated_at=?
+        WHERE drive_id=? AND text_status='pending' AND lower(COALESCE(extension, ''))='json';
+        """
+        let statement = try db.prepare(sql)
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: ISO8601DateFormatter().string(from: Date()))
+        try db.bindText(statement, index: 2, value: driveID)
+        _ = try db.step(statement)
+    }
+
+    private func updateTextStatus(
+        rowID: Int64,
+        indexedStatus: String,
+        textStatus: String,
+        textExcerpt: String?,
+        relativePath: String? = nil,
+        fileName: String? = nil
+    ) throws {
+        let sql = """
+        UPDATE files
+        SET indexed_status=?, text_status=?, text_excerpt=?, updated_at=?
+        WHERE rowid=?;
+        """
+        let statement = try db.prepare(sql)
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: indexedStatus)
+        try db.bindText(statement, index: 2, value: textStatus)
+        if let textExcerpt {
+            try db.bindText(statement, index: 3, value: textExcerpt)
+        } else {
+            try db.bindNull(statement, index: 3)
+        }
+        try db.bindText(statement, index: 4, value: ISO8601DateFormatter().string(from: Date()))
+        try db.bindInt64(statement, index: 5, value: rowID)
+        _ = try db.step(statement)
+
+        try db.exec("DELETE FROM files_fts WHERE rowid=\(rowID);")
+        if let textExcerpt, indexedStatus == "indexed_text", let relativePath, let fileName {
+            let fts = try db.prepare(
+                "INSERT INTO files_fts(rowid, relative_path, file_name, body) VALUES(?,?,?,?);"
+            )
+            defer { db.finalize(fts) }
+            try db.bindInt64(fts, index: 1, value: rowID)
+            try db.bindText(fts, index: 2, value: relativePath)
+            try db.bindText(fts, index: 3, value: fileName)
             try db.bindText(fts, index: 4, value: textExcerpt)
             _ = try db.step(fts)
         }
@@ -896,8 +1256,8 @@ actor DriveIndexer {
         let insertSQL = """
         INSERT INTO files(
           drive_id, relative_path, file_name, extension, size_bytes,
-          modified_at, indexed_status, text_excerpt, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?);
+          modified_at, indexed_status, text_status, text_excerpt, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?);
         """
         let statement = try db.prepare(insertSQL)
         defer { db.finalize(statement) }
@@ -913,15 +1273,17 @@ actor DriveIndexer {
         }
 
         let status = file.indexedStatus
+        let textStatus = file.textStatus
         let excerpt = file.textExcerpt
 
         try db.bindText(statement, index: 7, value: status)
+        try db.bindText(statement, index: 8, value: textStatus)
         if let excerpt {
-            try db.bindText(statement, index: 8, value: excerpt)
+            try db.bindText(statement, index: 9, value: excerpt)
         } else {
-            try db.bindNull(statement, index: 8)
+            try db.bindNull(statement, index: 9)
         }
-        try db.bindText(statement, index: 9, value: ISO8601DateFormatter().string(from: Date()))
+        try db.bindText(statement, index: 10, value: ISO8601DateFormatter().string(from: Date()))
         _ = try db.step(statement)
 
         let rowID = db.lastInsertRowID()
@@ -959,6 +1321,7 @@ actor DriveIndexer {
               size_bytes INTEGER,
               modified_at TEXT,
               indexed_status TEXT NOT NULL,
+              text_status TEXT NOT NULL DEFAULT 'pending',
               text_excerpt TEXT,
               updated_at TEXT NOT NULL,
               UNIQUE(drive_id, relative_path)
@@ -976,8 +1339,53 @@ actor DriveIndexer {
             CREATE INDEX IF NOT EXISTS idx_files_size_bytes ON files(size_bytes DESC);
             CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
             CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
+            CREATE INDEX IF NOT EXISTS idx_files_text_status ON files(text_status);
             """
         )
+        try ensureColumn(
+            db,
+            table: "files",
+            column: "text_status",
+            ddl: "TEXT NOT NULL DEFAULT 'pending'"
+        )
+        // Backfill rows from pre-v0.3.0 indexes.
+        try db.exec(
+            """
+            UPDATE files
+            SET text_status='done'
+            WHERE indexed_status='indexed_text'
+              AND (text_status IS NULL OR text_status='' OR text_status='pending')
+              AND text_excerpt IS NOT NULL;
+            """
+        )
+        try db.exec(
+            """
+            UPDATE files
+            SET text_status='skipped'
+            WHERE indexed_status='skipped_binary'
+              AND (text_status IS NULL OR text_status='' OR text_status='pending');
+            """
+        )
+    }
+
+    private static func ensureColumn(
+        _ db: SQLiteDatabase,
+        table: String,
+        column: String,
+        ddl: String
+    ) throws {
+        let statement = try db.prepare("PRAGMA table_info(\(table));")
+        defer { db.finalize(statement) }
+        var exists = false
+        while try db.step(statement) == SQLITE_ROW {
+            if db.columnText(statement, index: 1) == column {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            try db.exec("ALTER TABLE \(table) ADD COLUMN \(column) \(ddl);")
+        }
     }
 
     private func escapeLike(_ value: String) -> String {
@@ -1004,8 +1412,9 @@ actor DriveIndexer {
     }
 }
 
-/// Cross-isolation cancel flag for FileManager enumerator callbacks.
+/// Cross-isolation cancel / pause flags for FileManager enumerator callbacks and Phase 2 chunks.
 final class DriveIndexerCancelBox: @unchecked Sendable {
     static let shared = DriveIndexerCancelBox()
     var isCancelled = false
+    var isPaused = false
 }

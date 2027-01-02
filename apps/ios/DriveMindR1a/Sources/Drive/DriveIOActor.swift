@@ -5,6 +5,7 @@ struct IndexWalkFile: Sendable {
     let entry: DriveEntry
     let textExcerpt: String?
     let indexedStatus: String
+    let textStatus: String
     let readError: String?
 }
 
@@ -14,6 +15,8 @@ actor DriveIOActor {
     static let listingCap = 200
     /// Files pulled per batch so the actor can release between SQLite commits / UI updates.
     static let indexBatchSize = 40
+    /// Larger metadata-only batches for Phase 1 (filenames/sizes — no content reads).
+    static let metadataBatchSize = 750
     static let indexTextByteCap = ApprovedExcerptReader.indexMaximumBytes
 
     private var rootURL: URL?
@@ -23,6 +26,8 @@ actor DriveIOActor {
     private var indexEnumerator: FileManager.DirectoryEnumerator?
     private var indexWalkRoot: URL?
     private var indexWalkError: String?
+    private var indexExcludedTopLevel: Set<String> = []
+    private var indexMetadataOnly = false
 
     var hasActiveRoot: Bool { rootURL != nil }
 
@@ -311,8 +316,88 @@ actor DriveIOActor {
         }
     }
 
+    /// Fast Drive Overview: volume capacity + top-level folders with non-recursive item counts.
+    func loadDriveOverview() throws -> DriveOverview {
+        try ensureRootAccess()
+        guard let rootURL else { throw LocalReadError.notConnected }
+
+        let volumeName = Self.displayName(for: rootURL)
+        var totalCapacity: Int64?
+        var availableCapacity: Int64?
+        if let values = try? rootURL.resourceValues(forKeys: [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]) {
+            totalCapacity = values.volumeTotalCapacity.map(Int64.init)
+            if let important = values.volumeAvailableCapacityForImportantUsage {
+                availableCapacity = important
+            } else if let available = values.volumeAvailableCapacity {
+                availableCapacity = Int64(available)
+            }
+        }
+
+        let children = try FileManager.default.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+                .isRegularFileKey
+            ],
+            options: [.skipsHiddenFiles]
+        )
+
+        let bookmark = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+        let includeMap = TopLevelFolderPreferences.includedMap(forBookmarkData: bookmark)
+
+        var folders: [TopLevelFolderInfo] = []
+        for url in children {
+            let name = url.lastPathComponent
+            guard !name.hasPrefix(".") else { continue }
+            if PathSafety.shouldSkipDirectoryName(name) { continue }
+            guard let resource = try? url.resourceValues(
+                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+            ) else { continue }
+            if resource.isSymbolicLink == true { continue }
+            guard resource.isDirectory == true else { continue }
+
+            let itemCount: Int
+            if let items = try? FileManager.default.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) {
+                itemCount = items.filter { !$0.lastPathComponent.hasPrefix(".") }.count
+            } else {
+                itemCount = 0
+            }
+
+            folders.append(
+                TopLevelFolderInfo(
+                    name: name,
+                    itemCount: itemCount,
+                    isIncluded: TopLevelFolderPreferences.isIncluded(name, map: includeMap)
+                )
+            )
+        }
+
+        folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+
+        return DriveOverview(
+            volume: DriveVolumeInfo(
+                volumeName: volumeName,
+                totalCapacityBytes: totalCapacity,
+                availableCapacityBytes: availableCapacity
+            ),
+            folders: folders
+        )
+    }
+
     /// Starts a streaming index walk. Must be paired with `pullIndexBatch` / `endIndexWalk`.
-    func beginIndexWalk() throws {
+    func beginIndexWalk(
+        metadataOnly: Bool = false,
+        excludedTopLevelFolders: Set<String> = []
+    ) throws {
         guard let rootURL else { throw LocalReadError.notConnected }
         endIndexWalk()
         guard let enumerator = FileManager.default.enumerator(
@@ -331,9 +416,12 @@ actor DriveIOActor {
         indexEnumerator = enumerator
         indexWalkRoot = rootURL
         indexWalkError = nil
+        indexMetadataOnly = metadataOnly
+        indexExcludedTopLevel = excludedTopLevelFolders
     }
 
-    /// Pulls up to `limit` indexable files, reading bounded UTF-8 text inline (no NSFileCoordinator).
+    /// Pulls up to `limit` indexable files.
+    /// When the walk was started with `metadataOnly: true`, file contents are not opened.
     /// Returns `done == true` when the walk is finished. Releases the actor between batches so
     /// the indexer can commit SQLite and update UI without holding I/O.
     func pullIndexBatch(
@@ -388,6 +476,13 @@ actor DriveIOActor {
                 // Explicit heavy-folder skip even when not dot-prefixed (e.g. node_modules).
                 if PathSafety.shouldSkipDirectoryName(name) {
                     enumerator.skipDescendants()
+                    continue
+                }
+                // Top-level folder include/exclude toggles (Phase 1 + Phase 2 walks).
+                if isTopLevelDirectory(next, root: rootURL),
+                   indexExcludedTopLevel.contains(name) {
+                    enumerator.skipDescendants()
+                    continue
                 }
                 continue
             }
@@ -408,6 +503,13 @@ actor DriveIOActor {
                 continue
             }
 
+            // Root-level files are always included; files under excluded top-level folders are skipped.
+            if let top = relative.split(separator: "/").first.map(String.init),
+               relative.contains("/"),
+               indexExcludedTopLevel.contains(top) {
+                continue
+            }
+
             let entry = DriveEntry(
                 relativePath: relative,
                 name: name,
@@ -415,7 +517,19 @@ actor DriveIOActor {
                 sizeBytes: Int64(resource.fileSize ?? 0),
                 modifiedAt: resource.contentModificationDate
             )
-            batch.append(readIndexCandidate(entry: entry, fileURL: next, root: rootURL))
+            if indexMetadataOnly {
+                batch.append(
+                    IndexWalkFile(
+                        entry: entry,
+                        textExcerpt: nil,
+                        indexedStatus: "indexed_metadata",
+                        textStatus: "pending",
+                        readError: nil
+                    )
+                )
+            } else {
+                batch.append(readIndexCandidate(entry: entry, fileURL: next, root: rootURL))
+            }
         }
 
         return (batch, false, indexWalkError)
@@ -424,6 +538,47 @@ actor DriveIOActor {
     func endIndexWalk() {
         indexEnumerator = nil
         indexWalkRoot = nil
+        indexExcludedTopLevel = []
+        indexMetadataOnly = false
+    }
+
+    /// Phase 2: open a single indexed file for bounded text extraction.
+    func readTextForIndex(relativePath: String) throws -> IndexWalkFile {
+        try ensureRootAccess()
+        guard let rootURL else { throw LocalReadError.notConnected }
+        let aliases = [Self.displayName(for: rootURL)]
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        let safe = try PathSafety.sanitizeRelativePath(normalized)
+        guard !safe.isEmpty else { throw LocalReadError.invalidFile }
+        let fileURL = try PathSafety.resolveChild(root: rootURL, relativePath: safe)
+        let values = try fileURL.resourceValues(
+            forKeys: [
+                .isRegularFileKey,
+                .isSymbolicLinkKey,
+                .fileSizeKey,
+                .contentModificationDateKey
+            ]
+        )
+        guard values.isSymbolicLink != true, values.isRegularFile == true else {
+            throw LocalReadError.invalidFile
+        }
+        guard PathSafety.isContainedSkippingSymlinkResolution(file: fileURL, within: rootURL) else {
+            throw LocalReadError.outsideRoot
+        }
+        let entry = DriveEntry(
+            relativePath: safe,
+            name: fileURL.lastPathComponent,
+            isDirectory: false,
+            sizeBytes: Int64(values.fileSize ?? 0),
+            modifiedAt: values.contentModificationDate
+        )
+        return readIndexCandidate(entry: entry, fileURL: fileURL, root: rootURL)
+    }
+
+    private func isTopLevelDirectory(_ url: URL, root: URL) -> Bool {
+        let parent = url.deletingLastPathComponent().standardizedFileURL.path
+        return PathSafety.normalizedComparablePath(parent)
+            == PathSafety.normalizedComparablePath(root.standardizedFileURL.path)
     }
 
     func lastIndexWalkError() -> String? { indexWalkError }
@@ -466,6 +621,7 @@ actor DriveIOActor {
                     entry: entry,
                     textExcerpt: approved.text,
                     indexedStatus: "indexed_text",
+                    textStatus: "done",
                     readError: nil
                 )
             }
@@ -479,6 +635,7 @@ actor DriveIOActor {
                     entry: entry,
                     textExcerpt: text,
                     indexedStatus: "indexed_text",
+                    textStatus: "done",
                     readError: nil
                 )
             }
@@ -486,6 +643,7 @@ actor DriveIOActor {
                 entry: entry,
                 textExcerpt: nil,
                 indexedStatus: "skipped_binary",
+                textStatus: "skipped",
                 readError: nil
             )
         } catch LocalReadError.unreadableText {
@@ -493,6 +651,7 @@ actor DriveIOActor {
                 entry: entry,
                 textExcerpt: nil,
                 indexedStatus: "skipped_binary",
+                textStatus: "skipped",
                 readError: nil
             )
         } catch LocalReadError.emptyFile {
@@ -500,6 +659,7 @@ actor DriveIOActor {
                 entry: entry,
                 textExcerpt: nil,
                 indexedStatus: "indexed_metadata",
+                textStatus: "done",
                 readError: nil
             )
         } catch {
@@ -508,6 +668,7 @@ actor DriveIOActor {
                 entry: entry,
                 textExcerpt: nil,
                 indexedStatus: "indexed_metadata",
+                textStatus: "error",
                 readError: "\(entry.relativePath): \(error.localizedDescription)"
             )
         }

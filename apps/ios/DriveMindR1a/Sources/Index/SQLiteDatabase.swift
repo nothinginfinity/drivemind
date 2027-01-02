@@ -28,7 +28,9 @@ final class SQLiteDatabase: @unchecked Sendable {
             let message = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
             throw SQLiteError.openFailed(message)
         }
+        // WAL + NORMAL keeps Chat reads responsive while background indexing writes.
         try exec("PRAGMA journal_mode=WAL;")
+        try exec("PRAGMA synchronous=NORMAL;")
         try exec("PRAGMA foreign_keys=ON;")
     }
 

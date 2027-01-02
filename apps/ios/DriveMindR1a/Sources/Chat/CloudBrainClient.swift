@@ -139,7 +139,7 @@ struct CloudBrainClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("DriveMind/0.2.2", forHTTPHeaderField: "User-Agent")
+        request.setValue("DriveMind/0.3.0", forHTTPHeaderField: "User-Agent")
 
         var payload: [String: Any] = [
             "model": trimmedModel,
@@ -278,12 +278,14 @@ enum PathReferenceExtractor {
                     .replacingOccurrences(of: "- [dir] ", with: "")
                     .components(separatedBy: " (")
                     .first
-                if let path, !path.isEmpty { paths.append(path) }
+                if let path, isFilePathCandidate(path) { paths.append(path) }
             } else if trimmed.hasPrefix("file: ") {
-                paths.append(String(trimmed.dropFirst(6)))
+                let path = String(trimmed.dropFirst(6))
+                if isFilePathCandidate(path) { paths.append(path) }
             } else if trimmed.hasPrefix("Queued ") {
                 let rest = String(trimmed.dropFirst("Queued ".count))
-                if let path = rest.split(separator: " ").first.map(String.init), !path.isEmpty {
+                if let path = rest.split(separator: " ").first.map(String.init),
+                   isFilePathCandidate(path) {
                     paths.append(path)
                 }
             } else if trimmed.hasPrefix("- "),
@@ -293,12 +295,41 @@ enum PathReferenceExtractor {
                     .components(separatedBy: " (")
                     .first?
                     .trimmingCharacters(in: .whitespaces) ?? ""
-                if candidate.contains("/") || candidate.contains(".") {
+                if isFilePathCandidate(candidate) {
                     paths.append(candidate)
                 }
             }
         }
         var seen = Set<String>()
         return paths.filter { seen.insert($0).inserted }
+    }
+
+    /// Rejects folder/count summary strings such as `.: 5 files` or `.: 5 files / 66952 bytes`.
+    static func isFilePathCandidate(_ raw: String) -> Bool {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return false }
+        if candidate == "." || candidate == ".." { return false }
+        // Folder summary lines from drive_stats / folder_summary / live map.
+        if candidate.range(
+            of: #"^.+:\s*\d+\s+files(\s*/\s*\d+\s+bytes)?$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return false
+        }
+        if candidate.range(
+            of: #"^\d+\s+files(\s*/\s*\d+\s+bytes)?$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return false
+        }
+        // Reject remaining summary-like "label: value" lines that are not paths.
+        if candidate.contains(": ") { return false }
+        // Must look like a relative file path (extension and/or slash), not prose.
+        if candidate.contains("/") {
+            return !candidate.contains(" files")
+        }
+        let name = (candidate as NSString).lastPathComponent
+        let ext = (name as NSString).pathExtension
+        return !ext.isEmpty
     }
 }

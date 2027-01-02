@@ -2,6 +2,24 @@ import XCTest
 @testable import DriveMindR1a
 
 final class DriveIndexerTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        DriveIndexer.metadataCommitBatchSize = 10
+        DriveIndexer.textChunkSize = 10
+        DriveIndexer.commitBatchSize = 10
+        DriveIndexerCancelBox.shared.isCancelled = false
+        DriveIndexerCancelBox.shared.isPaused = false
+    }
+
+    override func tearDown() {
+        DriveIndexer.metadataCommitBatchSize = 750
+        DriveIndexer.textChunkSize = 350
+        DriveIndexer.commitBatchSize = 40
+        DriveIndexerCancelBox.shared.isCancelled = false
+        DriveIndexerCancelBox.shared.isPaused = false
+        super.tearDown()
+    }
+
     func testFTS5IndexesAndSearchesText() async throws {
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("dm-index-\(UUID().uuidString)", isDirectory: true)
@@ -28,6 +46,7 @@ final class DriveIndexerTests: XCTestCase {
             driveName: "test",
             rootLabel: "ROOT",
             io: io,
+            metadataOnlyForJSON: false,
             onProgress: { _ in }
         )
 
@@ -99,7 +118,15 @@ final class DriveIndexerTests: XCTestCase {
 
         let count = try await indexer.fileCount()
         XCTAssertEqual(count, 55)
-        XCTAssertTrue(snapshots.contains(where: { $0.message.contains("Scanned") }))
+        XCTAssertTrue(
+            snapshots.contains(where: {
+                $0.message.contains("Phase 1")
+                    || $0.message.contains("Phase 2")
+                    || $0.message.contains("Scanned")
+                    || $0.phase == .metadata
+            })
+        )
+        XCTAssertTrue(snapshots.contains(where: { $0.chatReady }))
     }
 
     func testCancelPreservesPartialIndexProgress() async throws {
@@ -214,6 +241,7 @@ final class DriveIndexerTests: XCTestCase {
             driveName: "large",
             rootLabel: "ROOT",
             io: io,
+            metadataOnlyForJSON: false,
             onProgress: { _ in }
         )
 
@@ -255,7 +283,12 @@ final class DriveIndexerTests: XCTestCase {
             diagnostic.lastError,
             "Scan error at broken.json: The file is unavailable."
         )
-        XCTAssertTrue(diagnostic.liveSummary.contains("Scanned"))
+        XCTAssertTrue(diagnostic.liveSummary.contains("Indexed 1 files"))
+
+        var live = IndexProgress(scanned: 3, indexed: 3, phase: .metadata, isRunning: true)
+        live.currentPath = "notes/a.md"
+        XCTAssertTrue(live.liveSummary.contains("Phase 1"))
+        XCTAssertTrue(live.liveSummary.contains("3"))
     }
 
     func testVolumeUUIDDisplayNameFallback() {
