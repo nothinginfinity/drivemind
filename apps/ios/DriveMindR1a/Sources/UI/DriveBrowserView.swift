@@ -274,7 +274,7 @@ struct DriveBrowserView: View {
                         : "\(folder.itemCount) items · excluded / skipped"
                 )
                 .font(.caption2)
-                .foregroundStyle(folder.isIncluded ? .secondary : .orange)
+                .foregroundStyle(folder.isIncluded ? Color.secondary : Color.orange)
             }
         }
         .disabled(store.indexProgress.isRunning)
