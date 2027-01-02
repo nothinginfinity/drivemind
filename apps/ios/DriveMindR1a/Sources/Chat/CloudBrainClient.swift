@@ -139,7 +139,7 @@ struct CloudBrainClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("DriveMind/0.3.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("DriveMind/0.3.1", forHTTPHeaderField: "User-Agent")
 
         var payload: [String: Any] = [
             "model": trimmedModel,

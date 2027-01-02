@@ -20,6 +20,8 @@ struct ChatPromptChip: Identifiable, Hashable, Sendable {
     let title: String
     let prompt: String
     let autoSend: Bool
+    /// What the on-device chat looks up for this chip, so it needn't ask the model.
+    let localPlan: SearchPlan
 }
 
 @MainActor
@@ -27,6 +29,7 @@ final class ChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var input = ""
     @Published var isResponding = false
+    @Published var progressText: String?
     @Published var availabilityNotice: String?
     @Published var lastToolPaths: [String] = []
     @Published var brainMode: ChatBrainMode = .local
@@ -40,37 +43,42 @@ final class ChatViewModel: ObservableObject {
         ChatPromptChip(
             id: "map",
             title: "Map this drive",
-            prompt: "Map this drive. Use drive_stats and list_folders, then give a concise layout overview with the most useful folders and file types.",
-            autoSend: true
+            prompt: "Map this drive. Give a concise overview of the most useful folders and file types.",
+            autoSend: true,
+            localPlan: SearchPlan(intent: .overview)
         ),
         ChatPromptChip(
             id: "clutter",
             title: "Find clutter / duplicates",
-            prompt: "Find clutter and likely duplicates. Use largest_files, recent_files, and search_filenames for copy/backup/old patterns, then suggest a short cleanup plan without deleting anything.",
-            autoSend: true
+            prompt: "Find clutter and likely duplicates. Check the largest files and names with copy or backup, then suggest a short cleanup plan without deleting anything.",
+            autoSend: true,
+            localPlan: SearchPlan(intent: .clutter)
         ),
         ChatPromptChip(
             id: "folder",
             title: "Summarize a folder",
-            prompt: "Summarize the top-level folders on this drive. Use folder_summary on the most important ones and tell me what each seems to contain.",
-            autoSend: true
+            prompt: "Summarize the most important top-level folders on this drive and tell me what each seems to contain.",
+            autoSend: true,
+            localPlan: SearchPlan(intent: .folder)
         ),
         ChatPromptChip(
             id: "recent",
             title: "Recent files",
-            prompt: "Show the most recent files on this drive with a one-line note about each, using recent_files and short read_file_excerpt calls only when needed.",
-            autoSend: true
+            prompt: "Show the most recent files on this drive with a one-line note about each.",
+            autoSend: true,
+            localPlan: SearchPlan(intent: .recent)
         ),
         ChatPromptChip(
             id: "bundle",
             title: "Build Slop Talk bundle",
-            prompt: "Help me build a Slop Talk handoff bundle. Find the most relevant recent notes/docs, summarize why each matters, and use add_to_bundle on the best candidates so I can review them in Bundle.",
-            autoSend: true
+            prompt: "Help me build a Slop Talk handoff bundle. Add the 3 most relevant recent notes or documents to the bundle and say why each matters.",
+            autoSend: true,
+            localPlan: SearchPlan(intent: .recent, fileTypes: ["md", "txt"], wantsBundle: true)
         )
     ]
 
-    private var session: LanguageModelSession?
-    private var sessionMapFingerprint: String?
+    /// Short memory for the on-device chat. Each question gets fresh sessions.
+    private var recap = ConversationRecap()
     private let store: DriveStore
     private let bundleStore: DistilledBundleStore
     private let connections: ConnectionsSettings
@@ -106,14 +114,9 @@ final class ChatViewModel: ObservableObject {
         switch model.availability {
         case .available:
             availabilityNotice = nil
-            Task { await ensureSession(forceRebuild: false) }
         case .unavailable(let reason):
-            session = nil
-            sessionMapFingerprint = nil
             availabilityNotice = unavailableMessage(reason)
         @unknown default:
-            session = nil
-            sessionMapFingerprint = nil
             availabilityNotice = "On-device model unavailable."
         }
     }
@@ -133,9 +136,6 @@ final class ChatViewModel: ObservableObject {
         do {
             let map = try await LiveDriveMap.build(rootName: rootName, indexer: store.indexer)
             liveDriveMapText = map.systemPromptSection()
-            if brainMode == .local {
-                await ensureSession(forceRebuild: true)
-            }
         } catch {
             liveDriveMapText = """
             LIVE DRIVE MAP:
@@ -146,7 +146,19 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
+    func startNewChat() {
+        guard !isResponding else { return }
+        messages = []
+        lastToolPaths = []
+        recap = ConversationRecap()
+        cloudHistory = []
+    }
+
     func send() {
+        send(localPlan: nil)
+    }
+
+    private func send(localPlan: SearchPlan?) {
         let prompt = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         input = ""
@@ -165,7 +177,7 @@ final class ChatViewModel: ObservableObject {
 
         switch brainMode {
         case .local:
-            sendLocal(prompt: prompt)
+            sendLocal(prompt: prompt, plan: localPlan)
         case .cloud:
             sendCloud(prompt: prompt)
         }
@@ -174,7 +186,7 @@ final class ChatViewModel: ObservableObject {
     func activatePromptChip(_ chip: ChatPromptChip) {
         if chip.autoSend {
             input = chip.prompt
-            send()
+            send(localPlan: chip.localPlan)
         } else {
             input = chip.prompt
         }
@@ -251,7 +263,7 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func sendLocal(prompt: String) {
+    private func sendLocal(prompt: String, plan: SearchPlan?) {
         refreshAvailability()
         guard availabilityNotice == nil else {
             messages.append(
@@ -264,49 +276,50 @@ final class ChatViewModel: ObservableObject {
         }
 
         isResponding = true
+        let engine = LocalChatEngine(
+            client: AppleLocalModelClient(),
+            services: DriveToolServices(io: store.io, indexer: store.indexer, bundleQueue: bundleQueue)
+        )
+        let recapSoFar = recap
         Task {
-            defer { isResponding = false }
-            await ensureSession(forceRebuild: false)
-            guard let session else {
-                messages.append(
-                    ChatMessage(
-                        role: .notice,
-                        text: availabilityNotice ?? "On-device Apple Intelligence model is unavailable."
-                    )
-                )
-                return
+            defer {
+                isResponding = false
+                progressText = nil
             }
             do {
-                let response = try await session.respond(to: prompt)
-                let answer = String(describing: response.content)
+                let answer = try await engine.answer(
+                    question: prompt,
+                    recap: recapSoFar,
+                    presetPlan: plan,
+                    onStatus: { [weak self] status in await self?.showProgress(status) }
+                )
                 await flushBundleQueue()
-                let toolPaths = PathReferenceExtractor.extract(from: String(describing: session.transcript))
-                lastToolPaths = toolPaths
-                if !toolPaths.isEmpty {
-                    messages.append(
-                        ChatMessage(
-                            role: .tool,
-                            text: "Referenced \(toolPaths.count) local path(s)",
-                            referencedPaths: toolPaths
-                        )
-                    )
-                }
+                lastToolPaths = answer.paths
+                recap.record(question: prompt, answer: answer.text, paths: answer.paths)
                 messages.append(
                     ChatMessage(
                         role: .assistant,
-                        text: answer,
-                        referencedPaths: toolPaths
+                        text: answer.text,
+                        referencedPaths: answer.paths
                     )
                 )
             } catch {
+                // Files the model already queued stay in the bundle, so say so.
+                await flushBundleQueue()
                 messages.append(
                     ChatMessage(
                         role: .notice,
-                        text: "Model error: \(error.localizedDescription)"
+                        text: error is LocalChatError
+                            ? error.localizedDescription
+                            : "Model error: \(error.localizedDescription)"
                     )
                 )
             }
         }
+    }
+
+    private func showProgress(_ text: String) {
+        progressText = text
     }
 
     private func sendCloud(prompt: String) {
@@ -390,48 +403,6 @@ final class ChatViewModel: ObservableObject {
                 )
             )
         }
-    }
-
-    private func ensureSession(forceRebuild: Bool) async {
-        let model = SystemLanguageModel.default
-        guard case .available = model.availability else {
-            session = nil
-            sessionMapFingerprint = nil
-            return
-        }
-
-        if liveDriveMapText.isEmpty {
-            await refreshLiveDriveMap()
-        }
-        let fingerprint = "\(store.folderLabel ?? "")|\(store.indexedFileCount)|\(liveDriveMapText.hashValue)"
-        if !forceRebuild, session != nil, sessionMapFingerprint == fingerprint {
-            return
-        }
-
-        let services = DriveToolServices(
-            io: store.io,
-            indexer: store.indexer,
-            bundleQueue: bundleQueue
-        )
-        let tools = DriveToolFactory.makeTools(services: services)
-        let instructions = localSystemPrompt()
-        session = LanguageModelSession(tools: tools) {
-            instructions
-        }
-        sessionMapFingerprint = fingerprint
-    }
-
-    private func localSystemPrompt() -> String {
-        """
-        You are DriveMind, an on-device assistant for one user-approved local drive folder.
-        Use tools to inspect the drive. Never invent file contents.
-        Prefer drive_stats / search_filenames / search_text / folder_summary before reading.
-        Keep answers concise. Mention relative paths for any file you cite.
-        Use add_to_bundle only for clearly useful handoff candidates.
-        Do not suggest uploading the whole drive. Distilled excerpts are the only handoff unit.
-
-        \(liveDriveMapText)
-        """
     }
 
     private func cloudSystemPrompt() -> String {

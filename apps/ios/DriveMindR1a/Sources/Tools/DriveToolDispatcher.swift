@@ -49,7 +49,8 @@ struct DriveToolDispatcher: Sendable {
                 return try await searchFilenames(query: query)
             case .searchText:
                 let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
-                return try await searchText(query: query)
+                let types = stringArg(arguments, keys: ["fileType", "file_type"]) ?? ""
+                return try await searchText(query: query, fileTypes: FileTypeFilter.parse(types))
             case .readFileExcerpt:
                 let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
                 return try await readFileExcerpt(relativePath: path)
@@ -103,8 +104,8 @@ struct DriveToolDispatcher: Sendable {
         return hits.map { "- \($0.relativePath) (\($0.sizeBytes) bytes)" }.joined(separator: "\n")
     }
 
-    func searchText(query: String, limit: Int = 20) async throws -> String {
-        let hits = try await services.indexer.searchText(query: query, limit: limit)
+    func searchText(query: String, limit: Int = 20, fileTypes: Set<String> = []) async throws -> String {
+        let hits = try await services.indexer.searchText(query: query, limit: limit, fileTypes: fileTypes)
         if hits.isEmpty { return "No text matches for \(query)" }
         return hits.map { hit in
             let snip = hit.snippet ?? ""
@@ -159,8 +160,8 @@ struct DriveToolDispatcher: Sendable {
         }.joined(separator: "\n")
     }
 
-    func recentFiles(limit: Int = 15) async throws -> String {
-        let hits = try await services.indexer.recentFiles(limit: limit)
+    func recentFiles(limit: Int = 15, fileTypes: Set<String> = []) async throws -> String {
+        let hits = try await services.indexer.recentFiles(limit: limit, fileTypes: fileTypes)
         if hits.isEmpty { return "No indexed files yet." }
         return hits.map { hit in
             let when = hit.modifiedAt.map { ISO8601DateFormatter().string(from: $0) } ?? "unknown"
@@ -326,7 +327,10 @@ struct DriveToolDispatcher: Sendable {
         case .searchText:
             description = "Full-text search the local FTS5 index and return matching files with short snippets."
             parameters = objectSchema(
-                properties: ["query": stringProperty("Full-text search query.")],
+                properties: [
+                    "query": stringProperty("Full-text search query."),
+                    "fileType": stringProperty("Optional file type to search, such as md.")
+                ],
                 required: ["query"]
             )
         case .readFileExcerpt:
