@@ -52,7 +52,8 @@ enum ApprovedExcerptReader {
                     coordinatedURL,
                     displayName: fileURL.lastPathComponent,
                     relativePath: displayRelative,
-                    maximumBytes: maximumBytes
+                    maximumBytes: maximumBytes,
+                    cleanCut: true
                 )
             }
         }
@@ -68,7 +69,8 @@ enum ApprovedExcerptReader {
             fileURL,
             displayName: fileURL.lastPathComponent,
             relativePath: displayRelative,
-            maximumBytes: maximumBytes
+            maximumBytes: maximumBytes,
+            cleanCut: true
         )
     }
 
@@ -145,7 +147,8 @@ enum ApprovedExcerptReader {
         _ url: URL,
         displayName: String,
         relativePath: String,
-        maximumBytes: Int
+        maximumBytes: Int,
+        cleanCut: Bool = false
     ) throws -> ApprovedExcerpt {
         // O_NOFOLLOW blocks a final-component symlink swap; O_NONBLOCK avoids FIFO hang;
         // fstat verifies a regular file before reading.
@@ -182,13 +185,15 @@ enum ApprovedExcerptReader {
         let trims: ClosedRange<Int> = isTruncated ? 0...3 : 0...0
         for trim in trims where prefix.count >= trim {
             let bounded = Data(prefix.prefix(prefix.count - trim))
-            if let text = String(data: bounded, encoding: .utf8) {
+            if let decoded = String(data: bounded, encoding: .utf8) {
+                let text = isTruncated && cleanCut ? ExcerptCutter.cleanCut(decoded) : decoded
                 return ApprovedExcerpt(
                     relativePath: relativePath,
                     fileName: displayName,
                     text: text,
-                    utf8Bytes: bounded.count,
-                    isTruncated: isTruncated
+                    utf8Bytes: text.utf8.count,
+                    isTruncated: isTruncated,
+                    originalBytes: Int64(info.st_size)
                 )
             }
         }
