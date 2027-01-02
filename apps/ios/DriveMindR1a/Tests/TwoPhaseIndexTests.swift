@@ -108,9 +108,16 @@ final class TwoPhaseIndexTests: XCTestCase {
             onProgress: { progressBox.append($0) }
         )
 
-        let textPaths = progressBox.snapshots()
-            .filter { $0.phase == .text }
-            .compactMap(\.currentPath)
+        // Only paths observed while Phase 2 is actively extracting text (ignore leftover Phase 1 path).
+        var textPaths: [String] = []
+        var lastTextIndexed = -1
+        for snapshot in progressBox.snapshots() where snapshot.phase == .text {
+            guard snapshot.textIndexed > lastTextIndexed,
+                  let path = snapshot.currentPath,
+                  !path.isEmpty else { continue }
+            lastTextIndexed = snapshot.textIndexed
+            textPaths.append(path)
+        }
         XCTAssertFalse(textPaths.isEmpty)
 
         let firstMD = textPaths.firstIndex(where: { $0.hasSuffix(".md") })
@@ -120,8 +127,8 @@ final class TwoPhaseIndexTests: XCTestCase {
         XCTAssertNotNil(firstCSV)
         XCTAssertNotNil(firstJSON)
         if let firstMD, let firstCSV, let firstJSON {
-            XCTAssertLessThan(firstMD, firstCSV)
-            XCTAssertLessThan(firstCSV, firstJSON)
+            XCTAssertLessThan(firstMD, firstCSV, "md should be text-indexed before csv: \(textPaths)")
+            XCTAssertLessThan(firstCSV, firstJSON, "csv should be text-indexed before json: \(textPaths)")
         }
     }
 

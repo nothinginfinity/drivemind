@@ -719,6 +719,7 @@ actor DriveIndexer {
     ) async throws {
         progress.phase = .text
         progress.chatReady = true
+        progress.currentPath = nil
 
         if metadataOnlyForJSON {
             try markJSONMetadataOnly(driveID: driveID)

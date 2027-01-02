@@ -283,7 +283,12 @@ final class DriveIndexerTests: XCTestCase {
             diagnostic.lastError,
             "Scan error at broken.json: The file is unavailable."
         )
-        XCTAssertTrue(diagnostic.liveSummary.contains("Scanned"))
+        XCTAssertTrue(diagnostic.liveSummary.contains("Indexed 1 files"))
+
+        var live = IndexProgress(phase: .metadata, indexed: 3, scanned: 3, isRunning: true)
+        live.currentPath = "notes/a.md"
+        XCTAssertTrue(live.liveSummary.contains("Phase 1"))
+        XCTAssertTrue(live.liveSummary.contains("3"))
     }
 
     func testVolumeUUIDDisplayNameFallback() {
