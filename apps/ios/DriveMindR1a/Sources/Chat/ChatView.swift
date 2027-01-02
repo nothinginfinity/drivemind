@@ -62,6 +62,16 @@ struct ChatView: View {
                 isResponding: viewModel.isResponding,
                 onSelect: { viewModel.activatePromptChip($0) }
             )
+            if let progress = viewModel.progressText {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(progress)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+            }
             if let slopTalkStatus {
                 Text(slopTalkStatus)
                     .font(.caption)
@@ -113,6 +123,10 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
+                Button("New Chat") {
+                    viewModel.startNewChat()
+                }
+                .disabled(viewModel.isResponding)
                 Button("Refresh model / drive map") {
                     viewModel.refreshAvailability()
                     Task { await viewModel.refreshLiveDriveMap() }

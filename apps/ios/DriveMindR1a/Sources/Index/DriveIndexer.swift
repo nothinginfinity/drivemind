@@ -184,14 +184,20 @@ actor DriveIndexer {
         }
     }
 
-    func searchFilenames(query: String, limit: Int = 40) throws -> [IndexHit] {
+    func searchFilenames(
+        query: String,
+        limit: Int = 40,
+        fileTypes: Set<String> = []
+    ) throws -> [IndexHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let like = "%\(escapeLike(trimmed))%"
+        let types = fileTypes.sorted()
         let sql = """
         SELECT relative_path, file_name, size_bytes, modified_at
         FROM files
-        WHERE file_name LIKE ? ESCAPE '\\' OR relative_path LIKE ? ESCAPE '\\'
+        WHERE (file_name LIKE ? ESCAPE '\\' OR relative_path LIKE ? ESCAPE '\\')
+          \(typeClause(types, column: "extension"))
         ORDER BY file_name COLLATE NOCASE
         LIMIT ?;
         """
@@ -199,7 +205,8 @@ actor DriveIndexer {
         defer { db.finalize(statement) }
         try db.bindText(statement, index: 1, value: like)
         try db.bindText(statement, index: 2, value: like)
-        try db.bindInt64(statement, index: 3, value: Int64(limit))
+        let next = try bindTypes(types, to: statement, from: 3)
+        try db.bindInt64(statement, index: next, value: Int64(limit))
 
         var hits: [IndexHit] = []
         while try db.step(statement) == SQLITE_ROW {
@@ -221,10 +228,17 @@ actor DriveIndexer {
         return hits
     }
 
-    func searchText(query: String, limit: Int = 40) throws -> [IndexHit] {
+    /// Finds files holding every word, or any of them with `matchAny`.
+    func searchText(
+        query: String,
+        limit: Int = 40,
+        fileTypes: Set<String> = [],
+        matchAny: Bool = false
+    ) throws -> [IndexHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let fts = ftsQuery(from: trimmed)
+        let fts = ftsQuery(from: trimmed, matchAny: matchAny)
+        let types = fileTypes.sorted()
         let sql = """
         SELECT f.relative_path, f.file_name, f.size_bytes, f.modified_at,
                snippet(files_fts, 2, '«', '»', '…', 18) AS snip,
@@ -232,13 +246,15 @@ actor DriveIndexer {
         FROM files_fts
         JOIN files f ON f.rowid = files_fts.rowid
         WHERE files_fts MATCH ?
+          \(typeClause(types, column: "f.extension"))
         ORDER BY score
         LIMIT ?;
         """
         let statement = try db.prepare(sql)
         defer { db.finalize(statement) }
         try db.bindText(statement, index: 1, value: fts)
-        try db.bindInt64(statement, index: 2, value: Int64(limit))
+        let next = try bindTypes(types, to: statement, from: 2)
+        try db.bindInt64(statement, index: next, value: Int64(limit))
 
         var hits: [IndexHit] = []
         while try db.step(statement) == SQLITE_ROW {
@@ -339,18 +355,31 @@ actor DriveIndexer {
         return try fetchHits(sql: sql, bindLimit: capped)
     }
 
-    func recentFiles(limit: Int = 15) throws -> [IndexHit] {
+    /// Text saved by the indexer (up to 256 KB), readable while the drive is unplugged.
+    func indexedText(relativePath: String) throws -> String? {
+        let statement = try db.prepare(
+            "SELECT text_excerpt FROM files WHERE relative_path = ? AND text_excerpt IS NOT NULL LIMIT 1;"
+        )
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: relativePath)
+        guard try db.step(statement) == SQLITE_ROW else { return nil }
+        return db.columnText(statement, index: 0)
+    }
+
+    func recentFiles(limit: Int = 15, fileTypes: Set<String> = []) throws -> [IndexHit] {
         let capped = min(max(limit, 1), 40)
+        let types = fileTypes.sorted()
         let sql = """
         SELECT relative_path, file_name, size_bytes, modified_at
         FROM files
+        WHERE 1=1 \(typeClause(types, column: "extension"))
         ORDER BY
           CASE WHEN modified_at IS NULL OR modified_at = '' THEN 1 ELSE 0 END,
           modified_at DESC,
           relative_path COLLATE NOCASE
         LIMIT ?;
         """
-        return try fetchHits(sql: sql, bindLimit: capped)
+        return try fetchHits(sql: sql, bindLimit: capped, types: types)
     }
 
     func folderSummary(relativePath: String, sampleLimit: Int = 12) throws -> FolderSummarySnapshot {
@@ -1219,10 +1248,11 @@ actor DriveIndexer {
         return samples
     }
 
-    private func fetchHits(sql: String, bindLimit: Int) throws -> [IndexHit] {
+    private func fetchHits(sql: String, bindLimit: Int, types: [String] = []) throws -> [IndexHit] {
         let statement = try db.prepare(sql)
         defer { db.finalize(statement) }
-        try db.bindInt64(statement, index: 1, value: Int64(bindLimit))
+        let next = try bindTypes(types, to: statement, from: 1)
+        try db.bindInt64(statement, index: next, value: Int64(bindLimit))
         var hits: [IndexHit] = []
         while try db.step(statement) == SQLITE_ROW {
             hits.append(
@@ -1395,15 +1425,31 @@ actor DriveIndexer {
             .replacingOccurrences(of: "_", with: "\\_")
     }
 
-    private func ftsQuery(from raw: String) -> String {
+    /// Quotes each word, so hyphens and words like AND or NOT are text rather than FTS5 syntax.
+    private func ftsQuery(from raw: String, matchAny: Bool) -> String {
         let tokens = raw
-            .split{ !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" }
+            .split { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" }
             .map(String.init)
-            .filter { !$0.isEmpty }
+            .filter { $0.contains { $0.isLetter || $0.isNumber } }
         if tokens.isEmpty {
             return "\"\(raw.replacingOccurrences(of: "\"", with: ""))\""
         }
-        return tokens.map { "\($0)*" }.joined(separator: " ")
+        return tokens.map { "\"\($0)\"*" }.joined(separator: matchAny ? " OR " : " ")
+    }
+
+    private func typeClause(_ types: [String], column: String) -> String {
+        guard !types.isEmpty else { return "" }
+        return "AND \(column) IN (\(types.map { _ in "?" }.joined(separator: ",")))"
+    }
+
+    /// Returns the next free parameter index.
+    private func bindTypes(_ types: [String], to statement: OpaquePointer, from index: Int32) throws -> Int32 {
+        var next = index
+        for type in types {
+            try db.bindText(statement, index: next, value: type)
+            next += 1
+        }
+        return next
     }
 
     private func parseDate(_ value: String) -> Date? {
