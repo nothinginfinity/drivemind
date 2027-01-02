@@ -115,20 +115,20 @@ final class DriveToolsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         let indexer = try DriveIndexer(directory: sandbox.appendingPathComponent("db"))
-        try indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
-        try indexer.upsertIndexedFile(
+        try await indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
+        try await indexer.upsertIndexedFile(
             driveID: "primary",
             relativePath: "Projects/readme.md",
             sizeBytes: 42,
             textExcerpt: "hello projects"
         )
-        try indexer.upsertIndexedFile(
+        try await indexer.upsertIndexedFile(
             driveID: "primary",
             relativePath: "Notes/todo.txt",
             sizeBytes: 12,
             textExcerpt: "buy milk"
         )
-        try indexer.upsertIndexedFile(
+        try await indexer.upsertIndexedFile(
             driveID: "primary",
             relativePath: "root.txt",
             sizeBytes: 4,
@@ -172,9 +172,9 @@ final class DriveToolsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         let indexer = try DriveIndexer(directory: sandbox.appendingPathComponent("db"))
-        try indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
-        try indexer.upsertIndexedFile(driveID: "primary", relativePath: "Notes/a.txt", sizeBytes: 1)
-        try indexer.upsertIndexedFile(driveID: "primary", relativePath: "Photos/b.txt", sizeBytes: 1)
+        try await indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
+        try await indexer.upsertIndexedFile(driveID: "primary", relativePath: "Notes/a.txt", sizeBytes: 1)
+        try await indexer.upsertIndexedFile(driveID: "primary", relativePath: "Photos/b.txt", sizeBytes: 1)
 
         let dispatcher = DriveToolServices(
             io: DriveIOActor(),
@@ -201,9 +201,9 @@ final class DriveToolsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sandbox) }
 
         let indexer = try DriveIndexer(directory: sandbox.appendingPathComponent("db"))
-        try indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
-        try indexer.upsertIndexedFile(driveID: "primary", relativePath: "Alpha/one.md", sizeBytes: 8)
-        try indexer.upsertIndexedFile(driveID: "primary", relativePath: "Beta/two.md", sizeBytes: 8)
+        try await indexer.upsertDrive(id: "primary", name: "SSD1TB", rootLabel: "SSD1TB")
+        try await indexer.upsertIndexedFile(driveID: "primary", relativePath: "Alpha/one.md", sizeBytes: 8)
+        try await indexer.upsertIndexedFile(driveID: "primary", relativePath: "Beta/two.md", sizeBytes: 8)
 
         let io = DriveIOActor()
         let services = DriveToolServices(
@@ -229,18 +229,22 @@ final class DriveToolsTests: XCTestCase {
             excerpt
         )
 
-        // FoundationModels Tool.call wrappers also swallow errors into plain text.
-        let tool = ListFoldersTool(services: services)
-        let toolResult = try await tool.call(arguments: .init(relativePath: "MissingFolder"))
-        XCTAssertTrue(toolResult.contains("not found"), toolResult)
+        // Cloud / shared invoke path must also swallow tool failures into plain text.
+        let invokedMissing = try await dispatcher.invoke(
+            name: "list_folders",
+            arguments: ["relativePath": "MissingFolder"]
+        )
+        XCTAssertTrue(invokedMissing.contains("not found"), invokedMissing)
 
-        let readTool = ReadFileExcerptTool(services: services)
-        let readResult = try await readTool.call(arguments: .init(relativePath: "Alpha/one.md"))
+        let invokedRead = try await dispatcher.invoke(
+            name: "read_file_excerpt",
+            arguments: ["relativePath": "Alpha/one.md"]
+        )
         XCTAssertTrue(
-            readResult.lowercased().contains("unavailable")
-                || readResult.lowercased().contains("reconnect")
-                || readResult.lowercased().contains("no drive"),
-            readResult
+            invokedRead.lowercased().contains("unavailable")
+                || invokedRead.lowercased().contains("reconnect")
+                || invokedRead.lowercased().contains("no drive"),
+            invokedRead
         )
     }
 }
