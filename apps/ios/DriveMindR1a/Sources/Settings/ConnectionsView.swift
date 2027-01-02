@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectionsView: View {
     @ObservedObject var settings: ConnectionsSettings
+    @ObservedObject var store: DriveStore
 
     var body: some View {
         Form {
@@ -12,6 +13,26 @@ struct ConnectionsView: View {
                 if !settings.statusText.isEmpty {
                     Text(settings.statusText)
                         .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Local Index") {
+                Text("Phase 1 always indexes JSON filenames and sizes. Phase 2 full-text extraction can skip JSON so giant backup dumps do not stall Chat.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Toggle("Metadata-only for .json files", isOn: $store.metadataOnlyForJSON)
+                    .disabled(store.indexProgress.isRunning)
+                if !store.metadataOnlyForJSON {
+                    Stepper(
+                        "JSON text size cap: \(jsonCapLabel)",
+                        value: $store.jsonTextSizeCapBytes,
+                        in: 0...8_388_608,
+                        step: 262_144
+                    )
+                    .disabled(store.indexProgress.isRunning)
+                    Text("0 means no extra cap beyond the global index text limit.")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -84,5 +105,15 @@ struct ConnectionsView: View {
         }
         .navigationTitle("Connections")
         .onAppear { settings.refreshSecretFlags() }
+    }
+
+    private var jsonCapLabel: String {
+        if store.jsonTextSizeCapBytes <= 0 {
+            return "none"
+        }
+        return ByteCountFormatter.string(
+            fromByteCount: Int64(store.jsonTextSizeCapBytes),
+            countStyle: .memory
+        )
     }
 }

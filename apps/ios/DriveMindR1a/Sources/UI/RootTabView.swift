@@ -27,13 +27,14 @@ struct DriveMindRootView: View {
 
                     BundleExportView(
                         bundleStore: bundleStore,
-                        connections: connections
+                        connections: connections,
+                        store: store
                     )
                     .tabItem { Label("Bundle", systemImage: "shippingbox") }
                     .tag(2)
 
                     NavigationStack {
-                        ConnectionsView(settings: connections)
+                        ConnectionsView(settings: connections, store: store)
                     }
                     .tabItem { Label("Settings", systemImage: "link") }
                     .tag(3)

@@ -11,7 +11,7 @@ Local-first iPhone app for chatting with a user-approved external drive folder u
 - **Slop Talk v2 handoff**: Settings / Connections stores base URL + Keychain bearer token; Bundle Drawer **Send to Slop Chat** POSTs distilled JSON to `/api/import/bundle`.
 - **Optional Cloud Brain (BYOK)**: OpenAI-compatible Chat Completions with the same local tools; only bounded tool outputs leave the device. API key in Keychain.
 - **App Intents**: `SearchDriveIntent`, `ReadFileExcerptIntent`, `BuildDistilledBundleIntent` + Shortcuts provider.
-- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.2.2`, App Icon, launch screen, export-compliance key.
+- **TestFlight-ready metadata**: bundle ID `com.jarededwards.drivemind`, display name `DriveMind`, version `0.3.0` (build 22), App Icon, launch screen, export-compliance key.
 
 ## Unsigned CI (macOS 26 / Xcode 26)
 ```sh

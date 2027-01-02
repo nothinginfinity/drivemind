@@ -15,11 +15,20 @@ final class DriveStore: ObservableObject {
     @Published private(set) var excerpt: ApprovedExcerpt?
     @Published private(set) var indexProgress = IndexProgress()
     @Published private(set) var indexedFileCount = 0
+    @Published private(set) var pendingTextCount = 0
     @Published private(set) var isBusy = false
+    @Published private(set) var driveOverview: DriveOverview?
+    @Published var metadataOnlyForJSON: Bool = IndexSettings.metadataOnlyForJSON {
+        didSet { IndexSettings.metadataOnlyForJSON = metadataOnlyForJSON }
+    }
+    @Published var jsonTextSizeCapBytes: Int = IndexSettings.jsonTextSizeCapBytes {
+        didSet { IndexSettings.jsonTextSizeCapBytes = jsonTextSizeCapBytes }
+    }
 
     let io = DriveIOActor()
     private(set) var indexer: DriveIndexer
     let driveID = "primary"
+    private var indexingTask: Task<Void, Never>?
 
     init(indexer: DriveIndexer? = nil) {
         if let indexer {
@@ -51,7 +60,9 @@ final class DriveStore: ObservableObject {
             hasBookmark = true
             statusText = "Local folder accessible"
             await refreshListing()
+            await refreshDriveOverview()
             indexedFileCount = (try? await indexer.fileCount()) ?? 0
+            pendingTextCount = (try? await indexer.pendingTextCount(driveID: driveID)) ?? 0
         } catch {
             connectionState = .bookmarkSavedDriveMissing
             folderLabel = nil
@@ -76,6 +87,7 @@ final class DriveStore: ObservableObject {
                 currentRelativePath = ""
                 statusText = "Local folder accessible"
                 await refreshListing()
+                await refreshDriveOverview()
             } catch {
                 connectionState = hasBookmark ? .bookmarkSavedDriveMissing : .disconnected
                 statusText = error.localizedDescription
@@ -96,6 +108,7 @@ final class DriveStore: ObservableObject {
                 connectionState = .connected
                 statusText = "Local folder accessible"
                 await refreshListing()
+                await refreshDriveOverview()
             } catch {
                 let saved = await io.hasSavedBookmark()
                 connectionState = saved ? .bookmarkSavedDriveMissing : .disconnected
@@ -108,6 +121,8 @@ final class DriveStore: ObservableObject {
     func disconnect() {
         Task {
             await indexer.requestCancel()
+            indexingTask?.cancel()
+            indexingTask = nil
             await io.disconnect(clearBookmark: true)
             connectionState = .disconnected
             folderLabel = nil
@@ -118,6 +133,8 @@ final class DriveStore: ObservableObject {
             listingTruncated = false
             listingTotal = 0
             indexedFileCount = 0
+            pendingTextCount = 0
+            driveOverview = nil
             statusText = "Disconnected. Folder permission cleared."
         }
     }
@@ -140,6 +157,32 @@ final class DriveStore: ObservableObject {
             connectionState = saved ? .bookmarkSavedDriveMissing : .disconnected
             entries = []
             statusText = "Drive unavailable or permission expired. Use Reconnect or re-select in Files."
+        }
+    }
+
+    func refreshDriveOverview() async {
+        guard connectionState == .connected else {
+            driveOverview = nil
+            return
+        }
+        do {
+            driveOverview = try await io.loadDriveOverview()
+        } catch {
+            // Overview is best-effort; keep last snapshot if refresh fails mid-session.
+            if driveOverview == nil {
+                statusText = "Connected, but drive overview is unavailable."
+            }
+        }
+    }
+
+    func setTopLevelFolderIncluded(_ folder: String, included: Bool) {
+        let bookmark = UserDefaults.standard.data(forKey: DriveIOActor.bookmarkKey)
+        TopLevelFolderPreferences.setIncluded(included, folder: folder, bookmarkData: bookmark)
+        if var overview = driveOverview {
+            if let index = overview.folders.firstIndex(where: { $0.name == folder }) {
+                overview.folders[index].isIncluded = included
+                driveOverview = overview
+            }
         }
     }
 
@@ -177,37 +220,48 @@ final class DriveStore: ObservableObject {
         excerpt = nil
     }
 
-    func startIndexing() {
+    func startIndexing(resumeTextOnly: Bool = false) {
         guard connectionState == .connected else {
             statusText = "Connect a folder before indexing."
             return
         }
-        Task {
+        indexingTask?.cancel()
+        indexingTask = Task {
             await indexer.resetCancel()
             let label = folderLabel ?? "Drive"
+            let excluded = excludedTopLevelFolders()
             do {
                 try await indexer.reindex(
                     driveID: driveID,
                     driveName: label,
                     rootLabel: label,
-                    io: io
+                    io: io,
+                    excludedTopLevelFolders: excluded,
+                    metadataOnlyForJSON: metadataOnlyForJSON,
+                    jsonTextSizeCapBytes: jsonTextSizeCapBytes,
+                    resumeTextOnly: resumeTextOnly
                 ) { [weak self] progress in
                     Task { @MainActor in
                         guard let self else { return }
                         self.indexProgress = progress
-                        // Live count climbs with each batch commit (cancel keeps partial rows).
-                        self.indexedFileCount = progress.indexed
+                        // Live count climbs with each Phase 1 batch commit (cancel keeps partial rows).
+                        if progress.phase == .metadata || progress.indexed > self.indexedFileCount {
+                            self.indexedFileCount = progress.indexed
+                        }
                     }
                 }
                 indexedFileCount = (try? await indexer.fileCount()) ?? 0
+                pendingTextCount = (try? await indexer.pendingTextCount(driveID: driveID)) ?? 0
                 statusText = indexProgress.message
             } catch LocalReadError.cancelled {
                 indexedFileCount = (try? await indexer.fileCount()) ?? indexedFileCount
+                pendingTextCount = (try? await indexer.pendingTextCount(driveID: driveID)) ?? pendingTextCount
                 statusText = indexProgress.message.isEmpty
                     ? "Indexing cancelled — kept \(indexedFileCount) files"
                     : indexProgress.message
             } catch {
                 indexedFileCount = (try? await indexer.fileCount()) ?? indexedFileCount
+                pendingTextCount = (try? await indexer.pendingTextCount(driveID: driveID)) ?? pendingTextCount
                 statusText = "Indexing failed: \(error.localizedDescription)"
                 indexProgress.isRunning = false
                 if indexProgress.lastError == nil {
@@ -217,9 +271,33 @@ final class DriveStore: ObservableObject {
         }
     }
 
+    func pauseIndexing() {
+        Task { await indexer.requestPause() }
+    }
+
+    func resumeIndexing() {
+        if indexProgress.isRunning && indexProgress.isPaused {
+            Task { await indexer.requestResume() }
+            return
+        }
+        // Resume Phase 2 after cancel / app relaunch when pending text remains.
+        startIndexing(resumeTextOnly: pendingTextCount > 0)
+    }
+
     func cancelIndexing() {
         Task { await indexer.requestCancel() }
     }
 
     var isConnected: Bool { connectionState == .connected }
+
+    var canResumeTextIndexing: Bool {
+        !indexProgress.isRunning && pendingTextCount > 0
+    }
+
+    private func excludedTopLevelFolders() -> Set<String> {
+        let bookmark = UserDefaults.standard.data(forKey: DriveIOActor.bookmarkKey)
+        let map = TopLevelFolderPreferences.includedMap(forBookmarkData: bookmark)
+        let known = driveOverview?.folders.map(\.name) ?? []
+        return TopLevelFolderPreferences.excludedFolders(from: map, knownFolders: known)
+    }
 }

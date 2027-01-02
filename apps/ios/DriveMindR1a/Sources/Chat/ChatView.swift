@@ -133,7 +133,7 @@ struct ChatView: View {
 
     private var connectionsSheet: some View {
         NavigationStack {
-            ConnectionsView(settings: connections)
+            ConnectionsView(settings: connections, store: store)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Done") { showConnectionsSheet = false }
@@ -404,12 +404,20 @@ private struct ChatBubbleView: View {
             Text(roleLabel)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            Text(message.text)
-                .font(message.role == .tool ? .footnote.monospaced() : .body)
-                .textSelection(.enabled)
-                .padding(10)
-                .background(bubbleBackground)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Group {
+                if message.role == .assistant {
+                    Text(Self.markdownText(message.text))
+                        .font(.body)
+                        .textSelection(.enabled)
+                } else {
+                    Text(message.text)
+                        .font(message.role == .tool ? .footnote.monospaced() : .body)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(10)
+            .background(bubbleBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             if showsChips {
                 ChatFileChips(
@@ -444,6 +452,17 @@ private struct ChatBubbleView: View {
         case .assistant: return Color.secondary.opacity(0.12)
         case .tool: return Color.teal.opacity(0.12)
         case .notice: return Color.orange.opacity(0.12)
+        }
+    }
+
+    /// Inline Markdown for assistant bubbles; falls back to plain text on parse failure.
+    private static func markdownText(_ text: String) -> AttributedString {
+        do {
+            var options = AttributedString.MarkdownParsingOptions()
+            options.interpretedSyntax = .inlineOnlyPreservingWhitespace
+            return try AttributedString(markdown: text, options: options)
+        } catch {
+            return AttributedString(text)
         }
     }
 }

@@ -38,21 +38,62 @@ struct IndexedFileRecord: Identifiable, Hashable, Sendable {
     let indexedStatus: String
 }
 
+enum IndexPhase: String, Sendable, Equatable {
+    case idle
+    case metadata
+    case text
+}
+
+struct DriveVolumeInfo: Sendable, Equatable {
+    let volumeName: String
+    let totalCapacityBytes: Int64?
+    let availableCapacityBytes: Int64?
+}
+
+struct TopLevelFolderInfo: Identifiable, Sendable, Equatable {
+    var id: String { name }
+    let name: String
+    /// Immediate (non-recursive) child count.
+    let itemCount: Int
+    var isIncluded: Bool
+}
+
+struct DriveOverview: Sendable, Equatable {
+    var volume: DriveVolumeInfo
+    var folders: [TopLevelFolderInfo]
+}
+
 struct IndexProgress: Sendable, Equatable {
     var scanned: Int = 0
     var indexed: Int = 0
     var skipped: Int = 0
     var errors: Int = 0
+    var textIndexed: Int = 0
+    var textTotal: Int = 0
+    var phase: IndexPhase = .idle
     var currentPath: String?
     var isRunning: Bool = false
+    var isPaused: Bool = false
     var isCancelled: Bool = false
+    /// True once Phase 1 has committed metadata — Chat tools can use the index.
+    var chatReady: Bool = false
     var message: String = "Idle"
     /// Visible diagnostic when a scan/read error occurs — indexing must never fail silently.
     var lastError: String?
 
     var liveSummary: String {
-        let current = currentPath.map { " · Current: \($0)" } ?? ""
-        return "Scanned \(scanned) · Indexed \(indexed) · Skipped \(skipped)\(current)"
+        let current = currentPath.map { " · \($0)" } ?? ""
+        switch phase {
+        case .metadata:
+            return "Phase 1: Metadata · \(indexed) files\(current)"
+        case .text:
+            let ready = chatReady ? " · Chat is ready!" : ""
+            return "Phase 2: Text search \(textIndexed) / \(textTotal)\(ready)\(current)"
+        case .idle:
+            return message.isEmpty
+                ? "Scanned \(scanned) · Indexed \(indexed) · Skipped \(skipped)\(current)"
+                : message
+        }
     }
 }
 

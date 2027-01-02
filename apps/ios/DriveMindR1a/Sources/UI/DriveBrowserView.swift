@@ -29,7 +29,10 @@ struct DriveBrowserView: View {
                     }
                     if store.isConnected {
                         Button("Refresh listing") {
-                            Task { await store.refreshListing() }
+                            Task {
+                                await store.refreshListing()
+                                await store.refreshDriveOverview()
+                            }
                         }
                         Button("Revoke local folder access", role: .destructive) {
                             store.disconnect()
@@ -37,16 +40,70 @@ struct DriveBrowserView: View {
                     }
                 }
 
+                if let overview = store.driveOverview, store.isConnected {
+                    Section {
+                        LabeledContent("Volume", value: overview.volume.volumeName)
+                        if let total = overview.volume.totalCapacityBytes {
+                            LabeledContent(
+                                "Capacity",
+                                value: ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                            )
+                        }
+                        if let available = overview.volume.availableCapacityBytes {
+                            LabeledContent(
+                                "Available",
+                                value: ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+                            )
+                        }
+                        Text("Uncheck giant backup folders before indexing. Excluded folders are skipped in Phase 1 and Phase 2.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+
+                        if overview.folders.isEmpty {
+                            Text("No top-level folders found.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(overview.folders) { folder in
+                                Toggle(isOn: Binding(
+                                    get: { folder.isIncluded },
+                                    set: { store.setTopLevelFolderIncluded(folder.name, included: $0) }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(folder.name)
+                                        Text(
+                                            folder.isIncluded
+                                                ? "\(folder.itemCount) items · included"
+                                                : "\(folder.itemCount) items · excluded / skipped"
+                                        )
+                                        .font(.caption2)
+                                        .foregroundStyle(folder.isIncluded ? .secondary : .orange)
+                                    }
+                                }
+                                .disabled(store.indexProgress.isRunning)
+                            }
+                        }
+                    } header: {
+                        Text("Drive Overview")
+                    }
+                }
+
                 Section("Local index") {
-                    Text("Incremental SQLite FTS5 index stays in the app container. Nothing is uploaded.")
+                    Text("Two-phase SQLite index stays in the app container. Chat works after Phase 1 metadata commits. Nothing is uploaded.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     LabeledContent("Indexed files", value: "\(store.indexedFileCount)")
+                    if store.pendingTextCount > 0 {
+                        LabeledContent("Pending text", value: "\(store.pendingTextCount)")
+                    }
                     if store.indexProgress.isRunning {
-                        // Indeterminate: streaming index has no pre-scanned total.
                         ProgressView {
                             Text(store.indexProgress.message)
                                 .font(.footnote)
+                        }
+                        if store.indexProgress.chatReady {
+                            Text("Chat is ready — metadata tools work while text indexes.")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
                         }
                         if let current = store.indexProgress.currentPath, !current.isEmpty {
                             Text(current)
@@ -54,14 +111,26 @@ struct DriveBrowserView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
-                        Button("Cancel indexing", role: .destructive) {
-                            store.cancelIndexing()
+                        HStack {
+                            if store.indexProgress.isPaused {
+                                Button("Resume") { store.resumeIndexing() }
+                            } else {
+                                Button("Pause") { store.pauseIndexing() }
+                            }
+                            Button("Cancel", role: .destructive) {
+                                store.cancelIndexing()
+                            }
                         }
                     } else {
                         Button("Build / re-index local FTS5") {
                             store.startIndexing()
                         }
                         .disabled(!store.isConnected)
+                        if store.canResumeTextIndexing {
+                            Button("Resume text indexing (\(store.pendingTextCount) pending)") {
+                                store.resumeIndexing()
+                            }
+                        }
                         Text(store.indexProgress.message)
                             .font(.caption)
                             .foregroundStyle(.secondary)

@@ -158,12 +158,14 @@ final class CloudBrainClientTests: XCTestCase {
         - notes/b.txt (3 bytes)
         file: README.md
         Queued docs/plan.md into Bundle Drawer
+        - .: 5 files / 66952 bytes
         """
         let paths = PathReferenceExtractor.extract(from: text)
         XCTAssertTrue(paths.contains("notes/a.md"))
         XCTAssertTrue(paths.contains("notes/b.txt"))
         XCTAssertTrue(paths.contains("README.md"))
         XCTAssertTrue(paths.contains("docs/plan.md"))
+        XCTAssertFalse(paths.contains(".: 5 files / 66952 bytes"))
     }
 }
 
