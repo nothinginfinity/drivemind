@@ -377,108 +377,147 @@ actor DriveIndexer {
     }
 
     func folderSummary(relativePath: String, sampleLimit: Int = 12) throws -> FolderSummarySnapshot {
-        let normalized = normalizeFolderPath(relativePath)
-        let likePrefix: String
-        if normalized.isEmpty {
-            likePrefix = "%"
-        } else {
-            likePrefix = "\(escapeLike(normalized))/%"
-        }
-
-        let fileSQL: String
-        let bindFolder: Bool
-        if normalized.isEmpty {
-            fileSQL = """
-            SELECT relative_path, file_name, extension, size_bytes
-            FROM files
-            ORDER BY relative_path COLLATE NOCASE
-            LIMIT 5000;
-            """
-            bindFolder = false
-        } else {
-            fileSQL = """
-            SELECT relative_path, file_name, extension, size_bytes
-            FROM files
-            WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\\'
-            ORDER BY relative_path COLLATE NOCASE
-            LIMIT 5000;
-            """
-            bindFolder = true
-        }
-
-        let statement = try db.prepare(fileSQL)
-        defer { db.finalize(statement) }
-        if bindFolder {
-            try db.bindText(statement, index: 1, value: normalized)
-            try db.bindText(statement, index: 2, value: likePrefix)
-        }
-
-        var fileCount = 0
-        var totalBytes: Int64 = 0
-        var extensionTallies: [String: Int] = [:]
-        var subfolderTallies: [String: (count: Int, bytes: Int64)] = [:]
-        var samples: [String] = []
+        let aliases = (try? rootAliases()) ?? []
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
         let sampleCap = min(max(sampleLimit, 1), 30)
 
-        while try db.step(statement) == SQLITE_ROW {
-            let path = db.columnText(statement, index: 0)
-            let name = db.columnText(statement, index: 1)
-            let ext = db.columnText(statement, index: 2)
-            let size = db.columnInt64(statement, index: 3)
-            let remainder: String
-            if normalized.isEmpty {
-                remainder = path
-            } else if path == normalized {
-                // Exact folder path match as a file (rare); count as file in folder.
-                remainder = name
-            } else if path.hasPrefix(normalized + "/") {
-                remainder = String(path.dropFirst(normalized.count + 1))
-            } else {
-                continue
-            }
-
-            if remainder.contains("/") {
-                let sub = String(remainder.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-                guard !sub.isEmpty else { continue }
-                let key = normalized.isEmpty ? sub : "\(normalized)/\(sub)"
-                let prior = subfolderTallies[key] ?? (0, 0)
-                subfolderTallies[key] = (prior.count + 1, prior.bytes + size)
-                continue
-            }
-
-            fileCount += 1
-            totalBytes += size
-            extensionTallies[ext, default: 0] += 1
-            if samples.count < sampleCap {
-                samples.append(path)
-            }
+        if !normalized.isEmpty && !folderExistsInIndex(normalized) {
+            return FolderSummarySnapshot(
+                relativePath: normalized,
+                fileCount: 0,
+                totalBytes: 0,
+                subfolders: [],
+                extensions: [],
+                sampleFilenames: []
+            )
         }
 
-        let extensions = extensionTallies
-            .map { DriveExtensionCount(fileExtension: $0.key, count: $0.value) }
-            .sorted {
-                if $0.count != $1.count { return $0.count > $1.count }
-                return $0.fileExtension.localizedCaseInsensitiveCompare($1.fileExtension) == .orderedAscending
-            }
-        let subfolders = subfolderTallies
-            .map { DriveFolderCount(folder: $0.key, fileCount: $0.value.count, totalBytes: $0.value.bytes) }
-            .sorted {
-                if $0.fileCount != $1.fileCount { return $0.fileCount > $1.fileCount }
-                return $0.folder.localizedCaseInsensitiveCompare($1.folder) == .orderedAscending
-            }
+        let fileCount: Int
+        let totalBytes: Int64
+        if normalized.isEmpty {
+            let statement = try db.prepare(
+                """
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                FROM files
+                WHERE instr(relative_path, '/') = 0;
+                """
+            )
+            defer { db.finalize(statement) }
+            _ = try db.step(statement)
+            fileCount = Int(db.columnInt64(statement, index: 0))
+            totalBytes = db.columnInt64(statement, index: 1)
+        } else {
+            let likePrefix = "\(escapeLike(normalized))/%"
+            let statement = try db.prepare(
+                """
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
+                FROM files
+                WHERE relative_path = ?
+                   OR (
+                     relative_path LIKE ? ESCAPE '\\'
+                     AND instr(substr(relative_path, length(?) + 2), '/') = 0
+                   );
+                """
+            )
+            defer { db.finalize(statement) }
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: likePrefix)
+            try db.bindText(statement, index: 3, value: normalized)
+            _ = try db.step(statement)
+            fileCount = Int(db.columnInt64(statement, index: 0))
+            totalBytes = db.columnInt64(statement, index: 1)
+        }
+
+        let extensions = try folderExtensionCounts(normalized: normalized, limit: 16)
+        let subfolders = try folderChildFolderCounts(normalized: normalized, limit: 20)
+        let samples = try folderSampleFiles(normalized: normalized, limit: sampleCap)
 
         return FolderSummarySnapshot(
-            relativePath: normalized.isEmpty ? "." : normalized,
+            relativePath: DriveToolPath.displayPath(normalized),
             fileCount: fileCount,
             totalBytes: totalBytes,
-            subfolders: Array(subfolders.prefix(20)),
-            extensions: Array(extensions.prefix(16)),
+            subfolders: subfolders,
+            extensions: extensions,
             sampleFilenames: samples
         )
     }
 
+    /// Lists immediate children from the SQLite index (no live disk I/O).
+    /// Returns `nil` when the index has no rows at all (caller should fall back to disk).
+    func listFolders(
+        relativePath: String,
+        cap: Int = 100
+    ) throws -> (entries: [DriveEntry], truncated: Bool, totalEligible: Int, folderMissing: Bool)? {
+        let totalIndexed = try fileCount()
+        guard totalIndexed > 0 else { return nil }
+
+        let aliases = try rootAliases()
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        if !normalized.isEmpty && !folderExistsInIndex(normalized) {
+            return ([], false, 0, true)
+        }
+
+        var collected: [DriveEntry] = []
+
+        // Immediate subfolders derived from indexed file paths.
+        let folderNames = try immediateChildFolderNames(normalized: normalized)
+        for name in folderNames {
+            let childPath = normalized.isEmpty ? name : "\(normalized)/\(name)"
+            collected.append(
+                DriveEntry(
+                    relativePath: childPath,
+                    name: name,
+                    isDirectory: true,
+                    sizeBytes: 0,
+                    modifiedAt: nil
+                )
+            )
+        }
+
+        // Immediate files in this folder.
+        let files = try immediateChildFiles(normalized: normalized)
+        collected.append(contentsOf: files)
+
+        let sorted = collected.sorted {
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory && !$1.isDirectory }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        let total = sorted.count
+        let limit = max(1, cap)
+        if sorted.count > limit {
+            return (Array(sorted.prefix(limit)), true, total, false)
+        }
+        return (sorted, false, total, false)
+    }
+
+    func topLevelFolderNames(limit: Int = 24) throws -> [String] {
+        try immediateChildFolderNames(normalized: "", limit: limit)
+    }
+
+    func rootAliases() throws -> [String] {
+        let statement = try db.prepare(
+            "SELECT name, root_label FROM drives ORDER BY connected_at DESC LIMIT 8;"
+        )
+        defer { db.finalize(statement) }
+        var aliases: [String] = []
+        var seen = Set<String>()
+        while try db.step(statement) == SQLITE_ROW {
+            for index in 0..<2 {
+                let value = db.columnText(statement, index: index)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { continue }
+                let key = value.lowercased()
+                if seen.insert(key).inserted {
+                    aliases.append(value)
+                }
+            }
+        }
+        return aliases
+    }
+
     func containsIndexedPath(_ relativePath: String) throws -> Bool {
-        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = (try? rootAliases()) ?? []
+        let trimmed = DriveToolPath.normalize(relativePath, rootAliases: aliases)
         guard !trimmed.isEmpty else { return false }
         let statement = try db.prepare("SELECT 1 FROM files WHERE relative_path = ? LIMIT 1;")
         defer { db.finalize(statement) }
@@ -486,7 +525,339 @@ actor DriveIndexer {
         return try db.step(statement) == SQLITE_ROW
     }
 
+    /// Inserts a metadata (+ optional text) row without live disk I/O — used by tests and offline tooling.
+    func upsertIndexedFile(
+        driveID: String,
+        relativePath: String,
+        sizeBytes: Int64 = 0,
+        modifiedAt: Date? = nil,
+        textExcerpt: String? = nil
+    ) throws {
+        let aliases = (try? rootAliases()) ?? []
+        let path = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        guard !path.isEmpty else { return }
+        let name = (path as NSString).lastPathComponent
+        let ext = (name as NSString).pathExtension.lowercased()
+        let status = textExcerpt == nil ? "indexed_metadata" : "indexed_text"
+        let modified = modifiedAt.map { ISO8601DateFormatter().string(from: $0) }
+
+        let insertSQL = """
+        INSERT INTO files(
+          drive_id, relative_path, file_name, extension, size_bytes,
+          modified_at, indexed_status, text_excerpt, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(drive_id, relative_path) DO UPDATE SET
+          file_name=excluded.file_name,
+          extension=excluded.extension,
+          size_bytes=excluded.size_bytes,
+          modified_at=excluded.modified_at,
+          indexed_status=excluded.indexed_status,
+          text_excerpt=excluded.text_excerpt,
+          updated_at=excluded.updated_at;
+        """
+        let statement = try db.prepare(insertSQL)
+        defer { db.finalize(statement) }
+        try db.bindText(statement, index: 1, value: driveID)
+        try db.bindText(statement, index: 2, value: path)
+        try db.bindText(statement, index: 3, value: name)
+        try db.bindText(statement, index: 4, value: ext)
+        try db.bindInt64(statement, index: 5, value: sizeBytes)
+        if let modified {
+            try db.bindText(statement, index: 6, value: modified)
+        } else {
+            try db.bindNull(statement, index: 6)
+        }
+        try db.bindText(statement, index: 7, value: status)
+        if let textExcerpt {
+            try db.bindText(statement, index: 8, value: textExcerpt)
+        } else {
+            try db.bindNull(statement, index: 8)
+        }
+        try db.bindText(statement, index: 9, value: ISO8601DateFormatter().string(from: Date()))
+        _ = try db.step(statement)
+
+        if let textExcerpt, status == "indexed_text" {
+            // Keep FTS in sync for newly inserted rowids.
+            let rowSQL = try db.prepare(
+                "SELECT rowid FROM files WHERE drive_id=? AND relative_path=? LIMIT 1;"
+            )
+            defer { db.finalize(rowSQL) }
+            try db.bindText(rowSQL, index: 1, value: driveID)
+            try db.bindText(rowSQL, index: 2, value: path)
+            guard try db.step(rowSQL) == SQLITE_ROW else { return }
+            let rowID = db.columnInt64(rowSQL, index: 0)
+            try db.exec("DELETE FROM files_fts WHERE rowid=\(rowID);")
+            let fts = try db.prepare(
+                "INSERT INTO files_fts(rowid, relative_path, file_name, body) VALUES(?,?,?,?);"
+            )
+            defer { db.finalize(fts) }
+            try db.bindInt64(fts, index: 1, value: rowID)
+            try db.bindText(fts, index: 2, value: path)
+            try db.bindText(fts, index: 3, value: name)
+            try db.bindText(fts, index: 4, value: textExcerpt)
+            _ = try db.step(fts)
+        }
+    }
+
     // MARK: - Private
+
+    private func folderExistsInIndex(_ normalized: String) -> Bool {
+        do {
+            let likePrefix = "\(escapeLike(normalized))/%"
+            let statement = try db.prepare(
+                """
+                SELECT 1 FROM files
+                WHERE relative_path = ? OR relative_path LIKE ? ESCAPE '\\'
+                LIMIT 1;
+                """
+            )
+            defer { db.finalize(statement) }
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: likePrefix)
+            return try db.step(statement) == SQLITE_ROW
+        } catch {
+            return false
+        }
+    }
+
+    private func immediateChildFolderNames(normalized: String, limit: Int = 10_000) throws -> [String] {
+        let sql: String
+        let statement: OpaquePointer
+        if normalized.isEmpty {
+            sql = """
+            SELECT DISTINCT
+              substr(relative_path, 1, instr(relative_path, '/') - 1) AS folder
+            FROM files
+            WHERE instr(relative_path, '/') > 0
+            ORDER BY folder COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            try db.bindInt64(statement, index: 1, value: Int64(max(1, limit)))
+        } else {
+            sql = """
+            SELECT DISTINCT
+              substr(
+                substr(relative_path, length(?) + 2),
+                1,
+                instr(substr(relative_path, length(?) + 2), '/') - 1
+              ) AS folder
+            FROM files
+            WHERE relative_path LIKE ? ESCAPE '\\'
+              AND instr(substr(relative_path, length(?) + 2), '/') > 0
+            ORDER BY folder COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            let likePrefix = "\(escapeLike(normalized))/%"
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: normalized)
+            try db.bindText(statement, index: 3, value: likePrefix)
+            try db.bindText(statement, index: 4, value: normalized)
+            try db.bindInt64(statement, index: 5, value: Int64(max(1, limit)))
+        }
+        defer { db.finalize(statement) }
+
+        var names: [String] = []
+        while try db.step(statement) == SQLITE_ROW {
+            let name = db.columnText(statement, index: 0)
+            if !name.isEmpty {
+                names.append(name)
+            }
+        }
+        return names
+    }
+
+    private func immediateChildFiles(normalized: String) throws -> [DriveEntry] {
+        let sql: String
+        let statement: OpaquePointer
+        if normalized.isEmpty {
+            sql = """
+            SELECT relative_path, file_name, size_bytes, modified_at
+            FROM files
+            WHERE instr(relative_path, '/') = 0
+            ORDER BY file_name COLLATE NOCASE;
+            """
+            statement = try db.prepare(sql)
+        } else {
+            sql = """
+            SELECT relative_path, file_name, size_bytes, modified_at
+            FROM files
+            WHERE relative_path LIKE ? ESCAPE '\\'
+              AND instr(substr(relative_path, length(?) + 2), '/') = 0
+            ORDER BY file_name COLLATE NOCASE;
+            """
+            statement = try db.prepare(sql)
+            let likePrefix = "\(escapeLike(normalized))/%"
+            try db.bindText(statement, index: 1, value: likePrefix)
+            try db.bindText(statement, index: 2, value: normalized)
+        }
+        defer { db.finalize(statement) }
+
+        var files: [DriveEntry] = []
+        while try db.step(statement) == SQLITE_ROW {
+            let path = db.columnText(statement, index: 0)
+            let name = db.columnText(statement, index: 1)
+            files.append(
+                DriveEntry(
+                    relativePath: path,
+                    name: name,
+                    isDirectory: false,
+                    sizeBytes: db.columnInt64(statement, index: 2),
+                    modifiedAt: parseDate(db.columnText(statement, index: 3))
+                )
+            )
+        }
+        return files
+    }
+
+    private func folderExtensionCounts(normalized: String, limit: Int) throws -> [DriveExtensionCount] {
+        let sql: String
+        let statement: OpaquePointer
+        if normalized.isEmpty {
+            sql = """
+            SELECT COALESCE(extension, ''), COUNT(*) AS c
+            FROM files
+            WHERE instr(relative_path, '/') = 0
+            GROUP BY COALESCE(extension, '')
+            ORDER BY c DESC, COALESCE(extension, '') COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            try db.bindInt64(statement, index: 1, value: Int64(max(1, limit)))
+        } else {
+            sql = """
+            SELECT COALESCE(extension, ''), COUNT(*) AS c
+            FROM files
+            WHERE relative_path = ?
+               OR (
+                 relative_path LIKE ? ESCAPE '\\'
+                 AND instr(substr(relative_path, length(?) + 2), '/') = 0
+               )
+            GROUP BY COALESCE(extension, '')
+            ORDER BY c DESC, COALESCE(extension, '') COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            let likePrefix = "\(escapeLike(normalized))/%"
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: likePrefix)
+            try db.bindText(statement, index: 3, value: normalized)
+            try db.bindInt64(statement, index: 4, value: Int64(max(1, limit)))
+        }
+        defer { db.finalize(statement) }
+
+        var extensions: [DriveExtensionCount] = []
+        while try db.step(statement) == SQLITE_ROW {
+            extensions.append(
+                DriveExtensionCount(
+                    fileExtension: db.columnText(statement, index: 0),
+                    count: Int(db.columnInt64(statement, index: 1))
+                )
+            )
+        }
+        return extensions
+    }
+
+    private func folderChildFolderCounts(normalized: String, limit: Int) throws -> [DriveFolderCount] {
+        let sql: String
+        let statement: OpaquePointer
+        if normalized.isEmpty {
+            sql = """
+            SELECT
+              substr(relative_path, 1, instr(relative_path, '/') - 1) AS folder,
+              COUNT(*) AS c,
+              COALESCE(SUM(size_bytes), 0) AS bytes
+            FROM files
+            WHERE instr(relative_path, '/') > 0
+            GROUP BY folder
+            ORDER BY c DESC, folder COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            try db.bindInt64(statement, index: 1, value: Int64(max(1, limit)))
+        } else {
+            sql = """
+            SELECT
+              ? || '/' || substr(
+                substr(relative_path, length(?) + 2),
+                1,
+                instr(substr(relative_path, length(?) + 2), '/') - 1
+              ) AS folder,
+              COUNT(*) AS c,
+              COALESCE(SUM(size_bytes), 0) AS bytes
+            FROM files
+            WHERE relative_path LIKE ? ESCAPE '\\'
+              AND instr(substr(relative_path, length(?) + 2), '/') > 0
+            GROUP BY folder
+            ORDER BY c DESC, folder COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            let likePrefix = "\(escapeLike(normalized))/%"
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: normalized)
+            try db.bindText(statement, index: 3, value: normalized)
+            try db.bindText(statement, index: 4, value: likePrefix)
+            try db.bindText(statement, index: 5, value: normalized)
+            try db.bindInt64(statement, index: 6, value: Int64(max(1, limit)))
+        }
+        defer { db.finalize(statement) }
+
+        var results: [DriveFolderCount] = []
+        while try db.step(statement) == SQLITE_ROW {
+            let folder = db.columnText(statement, index: 0)
+            guard !folder.isEmpty else { continue }
+            results.append(
+                DriveFolderCount(
+                    folder: folder,
+                    fileCount: Int(db.columnInt64(statement, index: 1)),
+                    totalBytes: db.columnInt64(statement, index: 2)
+                )
+            )
+        }
+        return results
+    }
+
+    private func folderSampleFiles(normalized: String, limit: Int) throws -> [String] {
+        let sql: String
+        let statement: OpaquePointer
+        if normalized.isEmpty {
+            sql = """
+            SELECT relative_path
+            FROM files
+            WHERE instr(relative_path, '/') = 0
+            ORDER BY relative_path COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            try db.bindInt64(statement, index: 1, value: Int64(max(1, limit)))
+        } else {
+            sql = """
+            SELECT relative_path
+            FROM files
+            WHERE relative_path = ?
+               OR (
+                 relative_path LIKE ? ESCAPE '\\'
+                 AND instr(substr(relative_path, length(?) + 2), '/') = 0
+               )
+            ORDER BY relative_path COLLATE NOCASE
+            LIMIT ?;
+            """
+            statement = try db.prepare(sql)
+            let likePrefix = "\(escapeLike(normalized))/%"
+            try db.bindText(statement, index: 1, value: normalized)
+            try db.bindText(statement, index: 2, value: likePrefix)
+            try db.bindText(statement, index: 3, value: normalized)
+            try db.bindInt64(statement, index: 4, value: Int64(max(1, limit)))
+        }
+        defer { db.finalize(statement) }
+        var samples: [String] = []
+        while try db.step(statement) == SQLITE_ROW {
+            samples.append(db.columnText(statement, index: 0))
+        }
+        return samples
+    }
 
     private func fetchHits(sql: String, bindLimit: Int) throws -> [IndexHit] {
         let statement = try db.prepare(sql)
@@ -506,20 +877,6 @@ actor DriveIndexer {
             )
         }
         return hits
-    }
-
-    private func normalizeFolderPath(_ relativePath: String) -> String {
-        var value = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value == "." || value == "./" {
-            value = ""
-        }
-        while value.hasPrefix("./") {
-            value = String(value.dropFirst(2))
-        }
-        while value.hasSuffix("/") {
-            value = String(value.dropLast())
-        }
-        return value
     }
 
     private func clearFiles(for driveID: String) throws {
@@ -613,6 +970,12 @@ actor DriveIndexer {
               body,
               tokenize = 'porter unicode61'
             );
+
+            CREATE INDEX IF NOT EXISTS idx_files_relative_path ON files(relative_path);
+            CREATE INDEX IF NOT EXISTS idx_files_file_name ON files(file_name COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_files_size_bytes ON files(size_bytes DESC);
+            CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
+            CREATE INDEX IF NOT EXISTS idx_files_extension ON files(extension);
             """
         )
     }

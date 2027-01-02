@@ -81,12 +81,35 @@ struct ChatView: View {
     @ToolbarContentBuilder
     private var chatToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            Picker("Brain", selection: $viewModel.brainMode) {
-                Text("Local").tag(ChatBrainMode.local)
-                Text("Cloud").tag(ChatBrainMode.cloud)
+            // Liquid Glass toolbars crush segmented pickers into an unreadable "L|C" circle.
+            // A compact Menu stays legible on iPhone while preserving one-tap mode switching.
+            Menu {
+                Button {
+                    viewModel.brainMode = .local
+                } label: {
+                    Label(
+                        "Local 3B",
+                        systemImage: viewModel.brainMode == .local ? "checkmark" : "iphone"
+                    )
+                }
+                Button {
+                    viewModel.brainMode = .cloud
+                } label: {
+                    Label(
+                        "Cloud",
+                        systemImage: viewModel.brainMode == .cloud ? "checkmark" : "cloud"
+                    )
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(viewModel.brainMode == .local ? "Local 3B" : "Cloud")
+                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .accessibilityLabel("Brain mode")
+                .accessibilityValue(viewModel.brainMode == .local ? "Local 3B" : "Cloud")
             }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 160)
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {

@@ -14,17 +14,21 @@ struct DriveToolServices: Sendable {
 
 struct ListFoldersTool: Tool {
     let name = "list_folders"
-    let description = "List folders and eligible files under a relative path on the connected local drive."
+    let description = "List folders and eligible files under a relative path. Prefers the local SQLite index (works offline)."
     let services: DriveToolServices
 
     @Generable
     struct Arguments {
-        @Guide(description: "Relative folder path under the drive root. Use empty string or . for the root.")
+        @Guide(description: "Relative folder path under the drive root. Use empty string, ., /, or the volume name for the root.")
         let relativePath: String
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.listFolders(relativePath: arguments.relativePath)
+        do {
+            return try await services.dispatcher.listFolders(relativePath: arguments.relativePath)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -40,7 +44,11 @@ struct SearchFilenamesTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.searchFilenames(query: arguments.query)
+        do {
+            return try await services.dispatcher.searchFilenames(query: arguments.query)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -56,7 +64,11 @@ struct SearchTextTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.searchText(query: arguments.query)
+        do {
+            return try await services.dispatcher.searchText(query: arguments.query)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -72,7 +84,11 @@ struct ReadFileExcerptTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.readFileExcerpt(relativePath: arguments.relativePath)
+        do {
+            return try await services.dispatcher.readFileExcerpt(relativePath: arguments.relativePath)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -90,7 +106,11 @@ struct DriveStatsTool: Tool {
 
     func call(arguments: Arguments) async throws -> String {
         _ = arguments
-        return try await services.dispatcher.driveStats()
+        do {
+            return try await services.dispatcher.driveStats()
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -106,8 +126,12 @@ struct LargestFilesTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let limit = arguments.limit == 0 ? 15 : arguments.limit
-        return try await services.dispatcher.largestFiles(limit: limit)
+        do {
+            let limit = arguments.limit == 0 ? 15 : arguments.limit
+            return try await services.dispatcher.largestFiles(limit: limit)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -123,8 +147,12 @@ struct RecentFilesTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        let limit = arguments.limit == 0 ? 15 : arguments.limit
-        return try await services.dispatcher.recentFiles(limit: limit)
+        do {
+            let limit = arguments.limit == 0 ? 15 : arguments.limit
+            return try await services.dispatcher.recentFiles(limit: limit)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -135,12 +163,16 @@ struct FolderSummaryTool: Tool {
 
     @Generable
     struct Arguments {
-        @Guide(description: "Relative folder path under the drive root. Use empty string or . for the root.")
+        @Guide(description: "Relative folder path under the drive root. Use empty string, ., /, or the volume name for the root.")
         let relativePath: String
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.folderSummary(relativePath: arguments.relativePath)
+        do {
+            return try await services.dispatcher.folderSummary(relativePath: arguments.relativePath)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 
@@ -156,7 +188,11 @@ struct AddToBundleTool: Tool {
     }
 
     func call(arguments: Arguments) async throws -> String {
-        try await services.dispatcher.addToBundle(relativePath: arguments.relativePath)
+        do {
+            return try await services.dispatcher.addToBundle(relativePath: arguments.relativePath)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: name)
+        }
     }
 }
 

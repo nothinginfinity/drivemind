@@ -27,62 +27,74 @@ struct DriveToolDispatcher: Sendable {
         guard let tool = DriveToolName(rawValue: name) else {
             return "Unknown tool: \(name)"
         }
-        let args = try Self.parseObject(argumentsJSON)
-        return try await invoke(tool, arguments: args)
+        let args = (try? Self.parseObject(argumentsJSON)) ?? [:]
+        return await invoke(tool, arguments: args)
     }
 
     func invoke(name: String, arguments: [String: Any]) async throws -> String {
         guard let tool = DriveToolName(rawValue: name) else {
             return "Unknown tool: \(name)"
         }
-        return try await invoke(tool, arguments: arguments)
+        return await invoke(tool, arguments: arguments)
     }
 
-    func invoke(_ tool: DriveToolName, arguments: [String: Any]) async throws -> String {
-        switch tool {
-        case .listFolders:
-            let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
-            return try await listFolders(relativePath: path)
-        case .searchFilenames:
-            let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
-            return try await searchFilenames(query: query)
-        case .searchText:
-            let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
-            return try await searchText(query: query)
-        case .readFileExcerpt:
-            let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
-            return try await readFileExcerpt(relativePath: path)
-        case .driveStats:
-            return try await driveStats()
-        case .largestFiles:
-            let limit = intArg(arguments, keys: ["limit", "n"]) ?? 15
-            return try await largestFiles(limit: limit)
-        case .recentFiles:
-            let limit = intArg(arguments, keys: ["limit", "n"]) ?? 15
-            return try await recentFiles(limit: limit)
-        case .folderSummary:
-            let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
-            return try await folderSummary(relativePath: path)
-        case .addToBundle:
-            let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
-            return try await addToBundle(relativePath: path)
+    func invoke(_ tool: DriveToolName, arguments: [String: Any]) async -> String {
+        do {
+            switch tool {
+            case .listFolders:
+                let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
+                return try await listFolders(relativePath: path)
+            case .searchFilenames:
+                let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
+                return try await searchFilenames(query: query)
+            case .searchText:
+                let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
+                return try await searchText(query: query)
+            case .readFileExcerpt:
+                let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
+                return try await readFileExcerpt(relativePath: path)
+            case .driveStats:
+                return try await driveStats()
+            case .largestFiles:
+                let limit = intArg(arguments, keys: ["limit", "n"]) ?? 15
+                return try await largestFiles(limit: limit)
+            case .recentFiles:
+                let limit = intArg(arguments, keys: ["limit", "n"]) ?? 15
+                return try await recentFiles(limit: limit)
+            case .folderSummary:
+                let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
+                return try await folderSummary(relativePath: path)
+            case .addToBundle:
+                let path = stringArg(arguments, keys: ["relativePath", "relative_path", "path"]) ?? ""
+                return try await addToBundle(relativePath: path)
+            }
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: tool.rawValue)
         }
     }
 
     // MARK: - Concrete tools
 
     func listFolders(relativePath: String, cap: Int = 100) async throws -> String {
-        let path = relativePath
-        let result = try await services.io.listChildren(relativePath: path, cap: cap)
-        var lines: [String] = [
-            "path: \(path.isEmpty ? "." : path)",
-            "count: \(result.entries.count)\(result.truncated ? " (truncated from \(result.totalEligible))" : "")"
-        ]
-        for entry in result.entries {
-            let kind = entry.isDirectory ? "dir" : "file"
-            lines.append("- [\(kind)] \(entry.relativePath) (\(entry.sizeBytes) bytes)")
+        let aliases = await rootAliases()
+        let path = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+
+        if let indexed = try await services.indexer.listFolders(relativePath: path, cap: cap) {
+            if indexed.folderMissing {
+                return await missingFolderMessage(path: path)
+            }
+            return formatListing(path: path, entries: indexed.entries, truncated: indexed.truncated, total: indexed.totalEligible)
         }
-        return lines.joined(separator: "\n")
+
+        // Index empty → live disk fallback.
+        do {
+            let result = try await services.io.listChildren(relativePath: path, cap: cap)
+            return formatListing(path: path, entries: result.entries, truncated: result.truncated, total: result.totalEligible)
+        } catch LocalReadError.invalidFile {
+            return await missingFolderMessage(path: path)
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: DriveToolName.listFolders.rawValue)
+        }
     }
 
     func searchFilenames(query: String, limit: Int = 30) async throws -> String {
@@ -101,10 +113,19 @@ struct DriveToolDispatcher: Sendable {
     }
 
     func readFileExcerpt(relativePath: String) async throws -> String {
-        let excerpt = try await services.io.readExcerpt(relativePath: relativePath)
-        var header = "file: \(excerpt.relativePath)\nbytes: \(excerpt.utf8Bytes)"
-        if excerpt.isTruncated { header += " (truncated)" }
-        return header + "\n\n" + excerpt.text
+        let aliases = await rootAliases()
+        let path = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        guard !path.isEmpty else {
+            return "relativePath is required for read_file_excerpt."
+        }
+        do {
+            let excerpt = try await services.io.readExcerpt(relativePath: path)
+            var header = "file: \(excerpt.relativePath)\nbytes: \(excerpt.utf8Bytes)"
+            if excerpt.isTruncated { header += " (truncated)" }
+            return header + "\n\n" + excerpt.text
+        } catch {
+            return DriveToolErrorFormatter.message(for: error, tool: DriveToolName.readFileExcerpt.rawValue)
+        }
     }
 
     func driveStats() async throws -> String {
@@ -148,7 +169,17 @@ struct DriveToolDispatcher: Sendable {
     }
 
     func folderSummary(relativePath: String) async throws -> String {
-        let summary = try await services.indexer.folderSummary(relativePath: relativePath)
+        let aliases = await rootAliases()
+        let path = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        let summary = try await services.indexer.folderSummary(relativePath: path)
+        if summary.fileCount == 0,
+           summary.subfolders.isEmpty,
+           !path.isEmpty {
+            let indexed = (try? await services.indexer.fileCount()) ?? 0
+            if indexed > 0 {
+                return await missingFolderMessage(path: path)
+            }
+        }
         var lines: [String] = [
             "folder: \(summary.relativePath)",
             "files: \(summary.fileCount)",
@@ -178,7 +209,8 @@ struct DriveToolDispatcher: Sendable {
     }
 
     func addToBundle(relativePath: String) async throws -> String {
-        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = await rootAliases()
+        let trimmed = DriveToolPath.normalize(relativePath, rootAliases: aliases)
         guard !trimmed.isEmpty else {
             return "relativePath is required"
         }
@@ -203,6 +235,40 @@ struct DriveToolDispatcher: Sendable {
     }
 
     // MARK: - Helpers
+
+    private func rootAliases() async -> [String] {
+        var aliases = (try? await services.indexer.rootAliases()) ?? []
+        if let label = await services.io.folderLabel() {
+            aliases.append(label)
+        }
+        return aliases
+    }
+
+    private func missingFolderMessage(path: String) async -> String {
+        let tops = (try? await services.indexer.topLevelFolderNames(limit: 24)) ?? []
+        let display = DriveToolPath.displayPath(path)
+        if tops.isEmpty {
+            return "Folder '\(display)' not found."
+        }
+        return "Folder '\(display)' not found. Top-level folders: \(tops.joined(separator: ", "))"
+    }
+
+    private func formatListing(
+        path: String,
+        entries: [DriveEntry],
+        truncated: Bool,
+        total: Int
+    ) -> String {
+        var lines: [String] = [
+            "path: \(DriveToolPath.displayPath(path))",
+            "count: \(entries.count)\(truncated ? " (truncated from \(total))" : "")"
+        ]
+        for entry in entries {
+            let kind = entry.isDirectory ? "dir" : "file"
+            lines.append("- [\(kind)] \(entry.relativePath) (\(entry.sizeBytes) bytes)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     private func stringArg(_ arguments: [String: Any], keys: [String]) -> String? {
         for key in keys {
@@ -247,9 +313,9 @@ struct DriveToolDispatcher: Sendable {
         let description: String
         switch name {
         case .listFolders:
-            description = "List folders and eligible files under a relative path on the connected local drive."
+            description = "List folders and eligible files under a relative path on the connected local drive. Uses the local SQLite index first (works offline)."
             parameters = objectSchema(properties: [
-                "relativePath": stringProperty("Relative folder path. Empty or . for root.")
+                "relativePath": stringProperty("Relative folder path. Empty, ., /, or the volume name for root.")
             ])
         case .searchFilenames:
             description = "Search the local SQLite index for filenames or relative paths matching a query."
@@ -285,7 +351,7 @@ struct DriveToolDispatcher: Sendable {
         case .folderSummary:
             description = "Summarize a specific relative folder: file count, size, subfolders, extensions, sample filenames."
             parameters = objectSchema(properties: [
-                "relativePath": stringProperty("Relative folder path. Empty or . for root.")
+                "relativePath": stringProperty("Relative folder path. Empty, ., /, or the volume name for root.")
             ])
         case .addToBundle:
             description = "Queue a verified relative path into the live handoff Bundle Drawer for user review/export."
