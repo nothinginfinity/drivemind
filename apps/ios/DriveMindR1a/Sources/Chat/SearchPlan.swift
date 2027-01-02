@@ -1,7 +1,7 @@
 import Foundation
 
 /// What the app should look up before the model answers.
-struct SearchPlan: Equatable, Sendable {
+struct SearchPlan: Hashable, Sendable {
     enum Intent: String, CaseIterable, Sendable {
         case search
         case file
