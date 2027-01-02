@@ -139,7 +139,7 @@ struct CloudBrainClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("DriveMind/0.2.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("DriveMind/0.2.2", forHTTPHeaderField: "User-Agent")
 
         var payload: [String: Any] = [
             "model": trimmedModel,
@@ -236,10 +236,16 @@ struct CloudBrainClient: Sendable {
             )
 
             for call in toolCalls {
-                let output = try await dispatcher.invoke(
-                    name: call.function.name,
-                    argumentsJSON: call.function.arguments
-                )
+                // Never let a local tool throw abort the cloud turn — return a plain-text result.
+                let output: String
+                do {
+                    output = try await dispatcher.invoke(
+                        name: call.function.name,
+                        argumentsJSON: call.function.arguments
+                    )
+                } catch {
+                    output = DriveToolErrorFormatter.message(for: error, tool: call.function.name)
+                }
                 toolTrace.append("\(call.function.name)")
                 referenced.append(contentsOf: PathReferenceExtractor.extract(from: output))
                 // Bound tool outputs before they re-enter the cloud prompt.

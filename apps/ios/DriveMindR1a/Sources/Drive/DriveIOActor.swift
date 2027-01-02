@@ -164,13 +164,32 @@ actor DriveIOActor {
         }
     }
 
+    /// Ensures the current root security-scoped resource is active.
+    /// Re-asserts access when the volume woke from sleep, or restores from the saved bookmark.
+    func ensureRootAccess() throws {
+        if let rootURL {
+            if !isAccessing {
+                let started = rootURL.startAccessingSecurityScopedResource()
+                isAccessing = started
+                if started { return }
+            } else {
+                return
+            }
+        }
+        // No live root or startAccess failed — try bookmark restore.
+        _ = try reconnectSavedBookmark()
+    }
+
     /// Lists children under a relative path. Sorted, then optionally capped.
     func listChildren(
         relativePath: String,
         cap: Int? = listingCap
     ) throws -> (entries: [DriveEntry], truncated: Bool, totalEligible: Int) {
+        try ensureRootAccess()
         guard let rootURL else { throw LocalReadError.notConnected }
-        let directory = try PathSafety.resolveChild(root: rootURL, relativePath: relativePath)
+        let aliases = [Self.displayName(for: rootURL)]
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        let directory = try PathSafety.resolveChild(root: rootURL, relativePath: normalized)
         guard PathSafety.isStrictlyContained(file: directory, within: rootURL)
                 || PathSafety.normalizedURL(directory) == PathSafety.normalizedURL(rootURL) else {
             throw LocalReadError.outsideRoot
@@ -265,15 +284,31 @@ actor DriveIOActor {
     }
 
     func readExcerpt(relativePath: String) throws -> ApprovedExcerpt {
+        do {
+            try ensureRootAccess()
+        } catch let error as LocalReadError {
+            throw error
+        } catch {
+            throw LocalReadError.inaccessible
+        }
         guard let rootURL else { throw LocalReadError.notConnected }
-        let safe = try PathSafety.sanitizeRelativePath(relativePath)
+        let aliases = [Self.displayName(for: rootURL)]
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        let safe = try PathSafety.sanitizeRelativePath(normalized)
         guard !safe.isEmpty else { throw LocalReadError.invalidFile }
         let fileURL = try PathSafety.resolveChild(root: rootURL, relativePath: safe)
-        return try ApprovedExcerptReader.read(
-            fileURL: fileURL,
-            approvedRoot: rootURL,
-            relativePath: safe
-        )
+        do {
+            return try ApprovedExcerptReader.read(
+                fileURL: fileURL,
+                approvedRoot: rootURL,
+                relativePath: safe
+            )
+        } catch let error as LocalReadError {
+            throw error
+        } catch {
+            // External volumes can report generic Cocoa errors when unplugged/asleep.
+            throw LocalReadError.inaccessible
+        }
     }
 
     /// Starts a streaming index walk. Must be paired with `pullIndexBatch` / `endIndexWalk`.
@@ -410,8 +445,11 @@ actor DriveIOActor {
     }
 
     func absoluteURL(forRelativePath relativePath: String) throws -> URL {
+        try ensureRootAccess()
         guard let rootURL else { throw LocalReadError.notConnected }
-        return try PathSafety.resolveChild(root: rootURL, relativePath: relativePath)
+        let aliases = [Self.displayName(for: rootURL)]
+        let normalized = DriveToolPath.normalize(relativePath, rootAliases: aliases)
+        return try PathSafety.resolveChild(root: rootURL, relativePath: normalized)
     }
 
     private func readIndexCandidate(entry: DriveEntry, fileURL: URL, root: URL) -> IndexWalkFile {

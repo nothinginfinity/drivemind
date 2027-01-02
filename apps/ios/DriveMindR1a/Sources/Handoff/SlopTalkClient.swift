@@ -146,7 +146,7 @@ struct SlopTalkClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("DriveMind/0.2.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("DriveMind/0.2.2", forHTTPHeaderField: "User-Agent")
         request.httpBody = try SlopTalkImportRequest(document: document).jsonData()
         return request
     }
